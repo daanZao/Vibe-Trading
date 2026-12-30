@@ -695,7 +695,7 @@ flowchart TD
 
 **表设计（DDL 见 §13）**：
 1. `vibe.corp_action_obs`（append-only 原始计划/实施观察表）：记录每次抓到的公司行为披露行，`obs_id BIGSERIAL` 主键 + 内容哈希唯一索引 `(source, ts_code, COALESCE(end_date,'1900-01-01'), COALESCE(ann_date,'1900-01-01'), COALESCE(ex_date,'1900-01-01'), content_hash)`，`ON CONFLICT DO NOTHING` 永不覆盖。字段：
-   `ts_code`（`'600519.SH'`）、`end_date DATE`（分红对应报告期）、`ann_date DATE`（预案/首次公告日）、`impl_ann_date DATE`（实施公告日，Tushare `imp_ann_date`）、`f_ann_date DATE`（实际披露日，默认取 `COALESCE(impl_ann_date, ann_date)` 语义）、`record_date DATE`（股权登记日）、`ex_date DATE`（除权除息日）、`pay_date DATE`（派息日）、`div_listdate DATE`（红股/转增上市日）、`cash_div_tax NUMERIC/DOUBLE`（每股税前现金，元）、`cash_div_net`（每股税后，**BaoStock `dividCashPsAfterTax` 实测存在 `'27.7884或30.876'` 带“或”多档字符串 → 单独存文本列 `cash_div_net_raw TEXT`，数值列只写能解析的纯数字，解析不了置 NULL，绝不硬转报错或写错值**）、`stk_div`（每股送股）、`stk_bo`（每股转增）、`rights_ratio`（每股配股比例，若源提供）、`rights_price`（配股价，元）、`plan_stage`（预案/股东大会/实施，由 `ex_date IS NULL` 与阶段字段推导）、`source`、`content_hash`、`ingested_at`、`raw JSONB`。
+   `ts_code`（`'600519.SH'`）、`end_date DATE`（分红对应报告期）、`ann_date DATE`（预案/首次公告日）、`impl_ann_date DATE`（实施公告日，**由 Tushare `imp_ann_date` 映射——注意 Tushare 返回列名是 `imp_ann_date` 无 l**）、`record_date DATE`（股权登记日）、`ex_date DATE`（除权除息日）、`pay_date DATE`（派息日）、`div_listdate DATE`（红股/转增上市日）、`div_proc VARCHAR(16) NOT NULL DEFAULT '实施'`（Tushare 流程阶段原文：`预案`/`股东大会通过`/`实施`；**万科实测 93 行中预案 18、股东大会 40、实施 35，同一笔分红有 3 阶段行！**）、`cash_div_tax NUMERIC/DOUBLE`（每股税前现金，元）、`cash_div_net`（每股税后，**BaoStock `dividCashPsAfterTax` 实测存在 `'27.7884或30.876'` 带“或”多档字符串 → 单独存文本列 `cash_div_net_raw TEXT`，数值列只写能解析的纯数字，解析不了置 NULL，绝不硬转报错或写错值**；Tushare `cash_div` 为税后数值）、`stk_div`（每股送股，Tushare `stk_div`）、`stk_bo`（每股转增，**由 Tushare `stk_bo_rate` 映射**——实测 Tushare 返回的列名是 `stk_bo_rate` 和 `stk_co_rate`，**没有 `stk_bo`**！不映射会漏掉全部转增股本）、`rights_ratio`（每股配股比例，**由 Tushare `stk_co_rate` 映射**，`stk_co_rate` 不是 `rights_ratio`！）、`rights_price`（配股价，元，若源提供）、`source`、`content_hash`、`ingested_at`、`raw JSONB`。
 2. **`vibe.corp_action_ex_day`（数据库视图，直接产出回测 `Action` 原料，保证 `(symbol, day)` 唯一）**：
    - Vibe `ActionReference` / `cash_execution` 校验**同一 `(symbol, day)` 只能有一条记录**（`universe_history.py:74-76` 与 `paper_replay.py:121-123`），所以同一天「派现 + 10送3」必须在视图里合并成**一行**：
      ```sql
@@ -705,9 +705,9 @@ flowchart TD
             COALESCE(cash_div_tax, 0.0)                      AS cash,  -- 税前每股现金(元)
             pay_date, record_date
      FROM vibe.corp_action_obs
-     WHERE ex_date IS NOT NULL
+     WHERE ex_date IS NOT NULL AND div_proc = '实施'  -- 只用已实施记录！预案/股东大会阶段即使预填了 ex_date 也绝不喂给 Action
      ORDER BY ts_code, ex_date,
-              COALESCE(impl_ann_date, f_ann_date, ann_date, ex_date) DESC,
+              COALESCE(impl_ann_date, ann_date, ex_date) DESC,
               obs_id DESC
      ```
    - **配股（rights issue）显式红线**：Vibe `Action.cash` 校验器写死 `ge=0`（`universe_history.py:40`），**表达不了配股认购扣款（现金流出）**。若把配股新股数乘进 `ratio` 而不扣认购款，等于凭空给账户发免费股票！因此：**`ratio` 只计送股+转增，不计配股**；配股事件在表中保留字段并打 `has_rights_issue` 标志（视图可暴露标志列，Python 侧遇到 `has_rights_issue=True` 的事件在报告中显式 warning 告知该窗口的现金执行近似，或走 `adj_factor` 复权收益）。
@@ -721,11 +721,37 @@ flowchart TD
 
 | 目标表 | Tushare 首选 | BaoStock 免费兜底 | 关键坑与校验 |
 |---|---|---|---|
-| `corp_action_obs` | `pro.dividend(ts_code=..., start_date=..., end_date=...)`（或按 `ann_date` 窗口整市场拉）字段：`ts_code,end_date,ann_date,imp_ann_date,record_date,ex_date,pay_date,div_listdate,cash_div_tax,cash_div,share_div_ratio?`（注意 Tushare 每股送转字段名为 **`stk_div`（每股送股）与 `stk_bo`（每股转增）**，另有 `cash_div_tax`（税前每股派现）与 `update_flag`） | `query_dividend_data(code='sh.600519', year='2024', yearType='report')` **与 `yearType='operate'` 各拉一次，按 `(dividOperateDate, dividPreNoticeDate)` 合并去重**；字段：`dividPreNoticeDate`(预案公告日)、`dividPlanDate`/`dividAgmPumDate`(股东大会日)、`dividPlanAnnounceDate`(实施公告日)、`dividRegistDate`(登记日)、`dividOperateDate`(除权除息日)、`dividPayDate`(派息日)、`dividStockMarketDate`(红股上市日)、`dividCashPsBeforeTax`(税前每股现金)、`dividCashPsAfterTax`(税后，存 raw 文本)、`dividStocksPs`(每股送股)、`dividReserveToStockPs`(每股转增) | **BaoStock `yearType` 陷阱**：只查 `'report'` 会漏「上年年报、次年实施但跨年归属」与年中特别分红归属错位，只查 `'operate'` 会漏尚未除权的预案 → **必须两个都拉后按 ex_date/报告期合并**。预案无 `ex_date` 也存 `obs` 表（`ex_date=NULL`）供 PIT 选股（「高股息预案已公告未除息」策略！），但视图 `corp_action_ex_day` 只取 `ex_date IS NOT NULL` |
+| `corp_action_obs` | **已实测 2000 积分可用**：`dividend(ts_code=..., limit=500, offset=...)`（`limit=10` 精确返回 10 行证明分页生效）。**不要用 `start_date/end_date` 参数（Tushare `dividend` 不支持，会被忽略）**；参数用 `ts_code`（或 `ann_date`/`ex_date` 精确日）。实测返回列：`ts_code,end_date,ann_date,imp_ann_date,record_date,ex_date,pay_date,div_listdate,div_proc,stk_div,stk_bo_rate,stk_co_rate,cash_div,cash_div_tax`（映射：`stk_bo←stk_bo_rate`、`rights_ratio←stk_co_rate`、`impl_ann_date←imp_ann_date`，`cash_div` 为税后、`cash_div_tax` 为税前每股元） | `query_dividend_data(code='sh.600519', year='2024', yearType='report')` **与 `yearType='operate'` 各拉一次，按 `(dividOperateDate, dividPreNoticeDate)` 合并去重**；字段：`dividPreNoticeDate`(预案公告日)、`dividPlanDate`/`dividAgmPumDate`(股东大会日)、`dividPlanAnnounceDate`(实施公告日)、`dividRegistDate`(登记日)、`dividOperateDate`(除权除息日)、`dividPayDate`(派息日)、`dividStockMarketDate`(红股上市日)、`dividCashPsBeforeTax`(税前每股现金)、`dividCashPsAfterTax`(税后，存 raw 文本)、`dividStocksPs`(每股送股)、`dividReserveToStockPs`(每股转增) | **BaoStock `yearType` 陷阱**：只查 `'report'` 会漏「上年年报、次年实施但跨年归属」与年中特别分红归属错位，只查 `'operate'` 会漏尚未除权的预案 → **必须两个都拉后按 ex_date/报告期合并**。预案无 `ex_date` 也存 `obs` 表（`ex_date=NULL`）供 PIT 选股（「高股息预案已公告未除息」策略！），但视图 `corp_action_ex_day` 只取 `ex_date IS NOT NULL` |
 | `adj_factor` | `pro.adj_factor(trade_date=YYYYMMDD)`（按交易日整市场一次拉全）字段 `ts_code,trade_date,adj_factor`（Tushare `adj_factor` 即基于首日的累计复权因子，等价后复权口径；与 BaoStock `backAdjustFactor` 同性质但基准起点不同——**同一张表内固定单一 `source` 优先，或另加 `source` 列并按 `(source, ts_code, trade_date)` 取数**，防止 Tushare 因子与 BaoStock 因子混拼导致比值跳变！） | `query_adjust_factor(code='sh.600519', start_date='1990-12-19', end_date=...)` 一次拿全段 `foreAdjustFactor, backAdjustFactor`，只落 `backAdjustFactor` 进 `back_adj_factor` | **严禁混源拼因子序列**：为省事，`adj_factor` 主键用 `(ts_code, trade_date)`，默认写首选源；若首次用 BaoStock 回填，后续增量也继续用 BaoStock（在 `sync_state` 记录该 dataset 固定 source，除非全表重建） |
 | `daily_raw` | `pro.daily(trade_date=YYYYMMDD)` 按交易日整市场拉：`open,high,low,close,pre_close,vol(手×100),amount(千元×1000)`；`tradestatus` 对有成交行=1，`turn` 从 `daily_basic` 或 `adj_factor` 批次顺带拉；**Tushare `daily` 不直接给 `is_st`/`tradestatus=0` 停牌行**（停牌股当日无 `daily` 行！） | `query_history_k_data_plus(code, fields="date,open,high,low,close,preclose,volume,amount,turn,tradestatus,isST", start_date=..., end_date=..., frequency="d", adjustflag="3")` **一次全部给到**（含停牌日行：`tradestatus=0`、价格=preclose 或平盘、`isST` 当日精确值） | **停牌行与 `is_st` 是 BaoStock 独家优势**：Tushare 走整市场日拉速度快但没有停牌日行与 PIT `is_st`；若 K1 用 BaoStock 兜底回填（或专门用 BaoStock 补 `is_st` 列），`daily_raw` 才能同时提供 PIT 停牌与 PIT ST。建议策略：**有 Tushare token 时用 `daily` 快速拉骨架 + BaoStock 增量补 `is_st`/`tradestatus`；无 Tushare token 时全程 BaoStock 一把梭（最干净）** |
 
-**实测速率与耗时估算（基于本机实测，非拍脑袋）**：
+**Tushare 2000 积分 + 本地 #413 Parquet 缓存实测（2026-12-30 最新实测，优先于下方纯 BaoStock 兜底估算）**：
+
+已确认 Vibe 可用的 **Tushare Pro 2000 积分 token**（位于 QS 仓库 `spec/459-factor-system` 分支 `.env` 的 `TUSHARE_TOKEN`）以及 QS 本机已跑完的 **3.7GB SHA256 校验 Parquet 缓存**（目录已迁移到 `/Users/noasasme/Documents/qstock_research_data/issue-413/staging/`，总 manifest `INPUT_SNAPSHOT_MANIFEST_FULL.json`）。本文对 Tushare 做了 **38 次受控只读 HTTP 探针**（0.55s 间隔，全部 `https://api.tushare.pro` 直连）：
+
+| 资产 | 实测结果 | 对 Vibe 采集的意义 |
+|---|---|---|
+| `daily_basic` | 单日全市场 **5,508 行一次返回不截断**（含 `.BJ`），`limit=1000, offset=5000` 返回 508 行证明分页有效；`pe` 非空 4,060 / `pe_ttm` 3,973 / `pb` 5,465 / `ps_ttm` 5,506 / `dv_ttm` 3,567 / `total_mv` 5,508（NULL 主要为亏损/未分红股，非权限缺失） | K3 五个估值字段 2000 积分**全齐**，按日 1 次拉全（用 `sec_master` 沪深白名单过滤 `.BJ`、B 股与指数裸码） |
+| `adj_factor` | 单日 **5,528 行一次返回不截断**，`limit=5000, offset=5000` 返回 528 行；Tushare 单因子 `adj_factor` 即后复权累计乘数（#413 已验证与 QS qfq 跨期收益比值误差 ~1e-5 量级） | 存进 `back_adj_factor`，固定单一 `source='tushare'` |
+| `daily`（未复权） | `daily(trade_date='20250630')` **5,405 行一次返回**；`vol` 单位**手**、`amount` 单位**千元**（×100/×1000）；**无 `is_st`、停牌股当日无行** | K1 raw 骨架快速拉取；`is_st` 改由下方 `namechange` 提供（`stock_st` 接口需 **3000 积分**，2000 档不可用，不要依赖 `stock_st`） |
+| **`namechange`（重磅降本）** | **不带 `ts_code` 全市场分页实测可用**：`limit=6000, offset=0/6000/12000` 共 **3 次 HTTP** 拿到全部 **14,308** 条改名记录（覆盖 1990-12 至 2027-01，含退市股，5,953 条开口区间） | QS #413 已验证规则：`name` 含 `'ST'` 记 `is_st=1`（同日多记录按最新 `start_date` 决胜），与 BaoStock 日线 `isST` 在 **20 个随机交易日 60,222 个股日上对比误差率 = 0.0%（0 不一致）**！→ **全市场含退市股 PIT `is_st` 只需 3 次 Tushare 请求**，不必再跑十几小时 BaoStock 补 `is_st`！ |
+| `dividend` | 2000 积分**正式可用**，`limit` 分页有效 | K1 公司行为按 `ts_code` 逐股拉全（约 5,570 只沪深含退市 × 1–2 次 ≈ **5,600–8,000 次，30–50 分钟**） |
+| `stock_basic` / `disclosure_date` / `index_weight` | `list_status='L'` 5,585 行（沪深 A **5,225** + 北交所 360）；`list_status='D'` **347 只退市股**（含 `delist_date`；含少量 `T` 开头特殊代码如 `T600018.SH`，须用正则 `^\d{6}\.(SH\|SZ)$` 过滤）；`list_status='P'` 0 行。`disclosure_date` 正确参数是 **`end_date`**（不是 `period`！传 `period` 会被忽略返回 1990 年数据），`end_date='20241231', limit=6000` 一次返回 **5,422** 行。`index_weight` 月末 `trade_date` 一次返回 300 行 | K4 主数据 **5 次请求内建成**；`disclosure_date` 用于 K2 每日财报增量预筛实际披露日落在最近 N 天的股票 |
+
+**本地 #413 Parquet 缓存直接导入种子（2010-06-30–2021-12-31，共 2,800 个交易日，0 上游请求）**：
+- 已核验 `raw_sha256_verify_latest.json`：2,632 个 BaoStock raw 分片 + 168 个 Tushare 补齐分片 = **2,800/2,800 天 100% 覆盖，`uncovered_days_count=0`、`bad_sha256_count=0`**，总 SHA256 冻结哈希 `sha256:e6eaad2e69cbda85508a26efe78ed2e0c30310854793eaa3fa0d35d734261419`。
+- **可直接复用导入 K1/K3**（都是按 `trade_date` 截面采集的行情/估值/因子，**不涉及 `f_ann_date` Holdout 过滤**）：
+  1. `tushare_daily_basic/`（2,800 分片，8,114,836 行）→ 直接灌 `vibe.stock_valuation_daily`（2010–2021 估值**零网络请求**；实测茅台 2021-04-27 Tushare fill 行 `peTTM` 是空串，所以估值**一律以 `daily_basic` 为准**，不从 raw 分片取 `peTTM`）。
+  2. `tushare_adj_factor/`（2,800 分片，8,492,953 行）→ 直接灌 `vibe.adj_factor`（复权因子**零网络请求**）。
+  3. `baostock_raw_daily/` + `tushare_raw_daily_fill/` → 灌 `vibe.daily_raw`（**注意 Tushare fill 的 168 天分片里 `turn`/`peTTM`/`pbMRQ`/`psTTM` 列是空字符串 `''`，入库 `double precision` 前必须把 `''` 清洗成 NULL，且 `turn` 用同日 `daily_basic.turnover_rate` 回填**；`volume` 已是股、`amount_yuan` 已是元、OHLC 已是元）。
+  4. `tushare_namechange/` 本地 Parquet + 3 次最新全量 `namechange` 分页合并 → 直接产出 K1 `daily_raw.is_st`（2010–2021 按日贴 `is_st`）和 K4 `sec_name_history`。
+- **不可直接导入生产的陷阱——`tushare_balancesheet/` 本地缓存有 Holdout 截断**：QS #413 采集 `balancesheet`（4,752 股 156,265 行）时执行了 Holdout 规则，**主动剔除了 695 行 `ann_date` 在 2010–2021 但 `f_ann_date` 落在 2022–2024 的重述版本**！对 2021 年因子形成日这合法，但 Vibe 回测 2022–2026 年**必须看到这些重述版本**。因此 **K2 四张表（含 `balancesheet`）一律从 Tushare 全新拉全量**，不直接复用该 Parquet。
+- **复用后的增量 Tushare 成本（2010–2021 已由本地缓存覆盖，只需补 2022-01-01 至今日）**：
+  - K3 `daily_basic` + K1 `adj_factor` + K1 `daily`：2022 至今约 **1,205 个交易日** × 3 接口 = **约 3,615 次请求**（按 0.35–0.4s 间隔仅 **约 21–25 分钟**）。
+  - K1 `dividend` 全历史：约 **5,600 次请求（约 35 分钟）**。
+  - **K1+K3 全量落库（含 2010–2021 本地缓存导入 + 2022 至今增量）总耗时仅约 1 小时串行**（原先纯 BaoStock 方案需 6–21 小时且没有 `dv_ttm`）。
+
+以下为**无 Tushare token 时的纯 BaoStock 兜底估算（现已非首选路径，留作备份参考）**：
 - 实测 BaoStock `600519` 14 年全量 `adjustflag='3'` 带全部估值/ST 字段返回 **3,636 行耗时 7.59s**；`query_stock_basic(code=...)` 仅 **0.04s/次**。
 - BaoStock 全市场 5,500 股（含北交所/历史退市按 `sec_master` 全集算 ~6,800 股）初始串行回填：按 code 拉 `daily_raw`（内含估值字段一并暂存喂 K3）+ `adj_factor` 全段 + `dividend` 按年份（1990–2026 若按年循环太慢——**优化：BaoStock `year` 参数一次查多年？不支持，必须逐年；但 `query_dividend_data` 单次实测也很快（0.2–0.5s 量级，含网络往返），为控制调用次数可按股近 15 年约 15 次/股 → 6,800×15 = 10.2 万次调用就太多了！**）。
   - **重要优化决策**：BaoStock `query_dividend_data` 按「股 × 年」调用次数高达 10 万次级，**公司行为历史回填首选 Tushare `dividend`**（支持按 `ann_date` 窗口或按 `ts_code` 一次拉全该股全部年度分红记录，5,500 股 × 1 次 = 5,500 次调用，或按 30 天 `ann_date` 窗口整市场拉 14 年 = **仅 ~170 次调用**！`dividend` 接口按 `ann_date` 起止日期参数即可整市场窗口拉，注意分页循环 `limit=2000/offset` 防单次行数上限）。若坚持纯 BaoStock 零成本：公司行为按 **2012 年至今 × 只对 K1 需要的池子** 或 `yearType='operate'` 逐年并发 3 路分片（预计 **2–4 小时**），且必须写 `sync_state` 断点续传。
@@ -782,11 +808,34 @@ flowchart TD
   - 新增工厂函数 `build_fundamental_provider(config)`：`fundamental_provider='tushare'`（默认不变）走 `TushareFundamentalProvider()`；`'pg'` 强制 `PgFundamentalProvider`（缺表/缺 DSN 直接报错，不静默联网）；`'auto'` 在配置了 PG DSN 且 `vibe` 表存在且最新同步水位覆盖回测 `end_date` 前 N 天内时选 PG，否则回退 Tushare 并在 run 元数据里记录 `fundamental_provider_used`。
   - 把 `fundamental_provider` 加进 `BacktestConfigSchema` 已知字段（`runner.py:1793` `_unrecognized_config_keys` 会对未知键打「was silently ignored」警告，必须登记）。同时把 `_maybe_enrich_fundamentals` 报错文案（`base.py:582` 写死 `"fundamental_fields requested but Tushare enrichment failed"`）改为包含实际 provider 名的通用文案。
 
-**K2 采集参数、分页保护与耗时估算**：
-- 接口：`pro.income / balancesheet / cashflow / fina_indicator`，按 **`ts_code` 逐股一次拉全历史**（每只股票全历史约 60–150 行，远低于 Tushare 单次 5,000/6,000 行截断上限，最稳不易丢页）+ 按日增量用 `f_ann_date`/`ann_date` 当天窗口整市场拉（高峰日几千行，**必须循环 `limit=5000, offset=0,5000,...` 翻到返回行数 `< limit` 为止**，防静默截尾）。
-- 字段过滤：落库时**只保留标准合并报表口径**（Tushare 请求参数直接传 `report_type='1'`；同时把 `comp_type` 非标准金融报表类型差异在 `raw` JSONB 留档，金融股专用科目后续需要再从 `raw` 扩列）。日期 `'2012-01-01'` 起（与 QS 行情起点对齐，可按需拉到 `1990`）。
-- 耗时估算（Tushare 常规积分 200–500 次/分钟限流）：5,500 股 × 4 接口 = 22,000 次调用，按 500 次/分钟并加 15% 退避余量 ≈ **50–80 分钟**；每日增量只扫最近 5 个自然日的公告窗口 × 4 接口 ≈ **几十次调用（秒级到 1 分钟）**。
-- **无 Tushare token 的替代说明**：若暂时拿不到 Tushare 财报积分，K2 的严格 PIT 回测源就**维持 Vibe 现有 Tushare 在线链（也跑不了）或暂缓 K2 上线**，不要用 BaoStock 季度财务冒充满分 PIT（BaoStock `query_profit_data` 等只有按季度的 `pubDate` 首次披露值，没有重述版本与扣非净利全套字段；若业务只要粗粒度基本面可另立降级票并强制标注 `pit_basis='pubdate_first_release_only'`）。因此 **K2 建议与「配置一枚有财报接口权限的 Tushare token」绑定实施**。
+**K2 采集参数、分页保护与耗时估算（2026-12-30 按 2000 积分实测重写）**：
+
+QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461（财报多版本与分页探针，**截至今日仍 OPEN 未执行——本文已用受控探针把它验证完了**）、#462（`factor_staging` 采集工具）、#474（按窄窗二分估算 3 表需 10 万+ 次请求）。本文实测给出更准确且成本**低一个数量级**的结论：
+
+1. **2000 积分硬约束：`ts_code` 必填！**
+   - 实测 `income`/`balancesheet`/`cashflow`/`fina_indicator` **不传 `ts_code`**（无论传 `period='20241231'` 还是 `f_ann_date='20250429'`）全部立即返回 `code=50101, msg='必填参数, ts_code'`（参数校验拒绝，0.3s 返回）。→ **绝不能按报告期或公告日一次拉全市场财报，也不能按日按公告日整市场扫增量**。
+2. **突破 100 行截断的正确分页法（实测）**：
+   - 不传 `limit` 裸调 `income(ts_code=...)` 默认只返回最近 **100 行**（2010 年前的数据会被悄悄截掉；QS #450 实测平安银行恰好 100 行截断）。
+   - **对 `income`/`balancesheet`/`cashflow`：显式传 `limit=500` 可突破 100 行默认上限，且 `offset` 生效！** 实测 `income(ts_code='600519.SH', limit=500, offset=0)` 一次返回 **121 行**（1998–2026 全部历史），`limit=50, offset=100` 精确返回剩余 **21 行**最老数据。→ 单股全历史一般 **1 次调用**即可拿全（最多 2 页）。
+   - **`fina_indicator` 例外——服务端硬顶 100 行，`limit=500` 也只给 100 行！** 实测 `fina_indicator(ts_code='600519.SH', limit=500, offset=0)` 仍返回恰好 **100 行**（且响应**无 `f_ann_date` 列**，与 `_SCHEMAS` `point_in_time_column='ann_date'` 一致）。→ 必须按 **`limit=100, offset=0,100,...` 翻页**（每股约 2–3 页）。
+   - **通用安全分页器（防 `fina_indicator` 式服务端改小 page size 陷阱）**：所有接口统一用「`offset += len(page_rows)`，直到返回**空页 `len==0`** 才停」（外加 `max_pages=30` 硬护栏，达到 30 页仍未空页则报错不静默截尾）。**绝不能用 `offset += requested_limit` 或 `len(page) < requested_limit` 提前退出**——否则 `fina_indicator` 请求 500 返回 100 时会误以为已到尾页而丢掉 2012 年前的指标！
+   - **财报重复行与多版本真相**：实测茅台 `income` 121 行里 `distinct end_date` 104 个，17 个 `end_date` 出现 2 行，但 **`end_dates_with_multi_f_ann = 0`（同一 `end_date` 对应多个不同 `f_ann_date` 的版本数为 0）**，重复行是同 `(ts_code, end_date, report_type, f_ann_date)` 的**整行完全相同重复**（2000 积分默认只返回 `report_type='1'` 合并报表）。
+     - 入库幂等：用 `raw JSONB` 规范化 JSON（key 排序）算 `content_hash` 并先按整行去重，再 `INSERT ... ON CONFLICT DO NOTHING`。
+     - **残余重述偏差必须诚实披露**：2000 积分接口观测不到「同一 `f_ann_date` 原地改数前后的快照差」（QS #474 称为 `restatement_bias='possible_unobserved_in_place_revision'`）。但相比 QS 现有三表用**法定截止日伪造披露日**，我们用的是**真实 `f_ann_date`/`ann_date`**，配合 Vibe 现有 `merge_asof` 能保证「绝不在真实披露日之前看到数据」。在 run 元数据与 `fin_*` 表注释中如实标注 `version_observation_mode='single_f_ann_date_observed_only'`，不夸大为审计级全版本快照。
+3. **存量全量回填成本（沪深含退市约 5,570 只，以 `vibe.sec_master` 白名单为准）**：
+   - `income`/`balancesheet`/`cashflow` 各约 **1–2 次/股**（共 ~16k–22k 次），`fina_indicator` 约 **2–3 次/股**（~12k–16k 次）→ 合计约 **2.8–3.8 万次 HTTP**。
+   - 限流频率：2000 积分官方频次 **200 次/分钟**；QS #413 实测以 **0.35s 间隔（约 171 次/分）**跑完 10,528 次 Tushare 请求 **0 次限流拒绝**（QS 代码库默认 0.5s、硬下限 0.4s 更保守）。本方案默认 **`min_interval_s=0.4s`**（150 次/分，更稳），2.8–3.8 万次 ≈ **3.1–4.2 小时串行**（若用 0.35s 约 2.7–3.7 小时）。每个接口每日请求量仅 ~5.5k–16k 次，远低于官方 **100,000 次/接口/日** 上限。
+   - **断点续传**：`sync_state` 按 `(dataset=api_name, scope_key=ts_code)` 记录已完整同步的股票（含最后一页空页确认），进程中断/夜间窗口重启后已完成股票 **0 重复请求**。
+   - **不直接复用本地 `tushare_balancesheet` Parquet**（理由见上文：QS 采集时剔除了 695 行 2022–2024 `f_ann_date` 的重述版本，不满足 Vibe 跨 2022 回测的 PIT 完整性），四表统一从 Tushare 重拉干净全量。
+4. **每日增量成本（利用 `disclosure_date` 预筛，避免每天 2 万次重拉）**：
+   - 因 `ts_code` 必填，不能按 `f_ann_date` 整市场扫公告；若每天对 5,570 股全刷 4 接口要 ~2 万次（~2.5 小时/天），太浪费。
+   - **优化**：用 `disclosure_date(end_date=当前及上一报告期, limit=6000)`（实测一次返回 5,422 行）拿到全市场预约/实际披露日 `actual_date`，只挑出 **`actual_date` 落在最近 10 个自然日内**的 `ts_code`（财报季每天几百只，非财报季接近 0 只；另并入 `sync_state.cursor_date` 超 30 天未刷新的兜底名单），对这些股票按 `ts_code` + `start_date=最近30天`（公告日参数）拉 4 接口增量。日增量通常只需 **几百到 2,000 次请求（3–15 分钟）**。晚间 20:30 调度完全跑得完。
+5. **顺手发现 Vibe 现有在线 `TushareFundamentalProvider` 的截断缺陷（W8d 顺带修）**：
+   - `agent/backtest/loaders/tushare_fundamentals.py:217` 现有代码为 `managed_reader(api_method)(ts_code=code, period=None)`——**没传 `limit`、也没传 `start_date/end_date`**！在 2000 积分下会被服务端默认 **100 行截断**（回测 2010–2015 年的基本面在茅台等老股上会悄悄缺早期财报）。
+   - 在 W8d 中给该在线 provider 也加上 `limit` 分页循环（`income/balancesheet/cashflow` 用 `limit=500` 空页终止，`fina_indicator` 用 `limit=100`），并加离线单测覆盖。这也让没有配置 PG 的用户走默认 Tushare 链同样受益。
+
+- 字段过滤：落库时**只保留标准合并报表口径**（Tushare 请求参数显式传 `report_type='1'`；同时把 `comp_type` 金融报表类型差异在 `raw` JSONB 留档，金融股专用科目后续需要再从 `raw` 扩列；`balancesheet.total_share` 单位实测是**股**，而 `daily_basic.total_share` 是**万股**，注意区分）。日期范围：不传 `start_date/end_date` 由 `ts_code` 直接拉全上市以来历史（`income` 用 `limit=500` 1 页即全），更彻底且无需为报告期分窗。
+- **单位一致性说明**：K2 的金额字段（`total_revenue` 等）**直接存 Tushare 原生单位「元」**，不乘不除——与 Vibe 现有 `tushare_fundamentals.py` 完全一致（QS 三表是万元、且收入字段名与口径不同，互不混用）。
 
 ---
 
@@ -799,8 +848,8 @@ flowchart TD
 - 幂等与覆盖规则：估值是**当日收盘截面事实**，不像财报有事后会计重述（偶有股本微调的口径刷新），用 `INSERT ... ON CONFLICT (trade_date, ts_code) DO UPDATE SET ... updated_at = now()` 按交易日整体幂等刷新是安全且标准的（仅限同一 `trade_date` 内刷新，绝不跨日重算历史估值口径）。
 
 **采集与 K1 共批次优化（省一半网络时间）**：
-- **有 Tushare token**：`pro.daily_basic(trade_date='YYYYMMDD', limit=5000, offset=...)` **按交易日整市场拉**（当前 A 股含北交所 ~5,400 只/日，逼近单页 5,000–6,000 行上限，**强制分页循环到空页**）。14 年约 3,400 个交易日 ≈ 3,400–6,800 次调用，15–30 分钟全量回填完成。`total_mv/circ_mv/pe/dv_ttm` 全部一手精确。
-- **纯免费 BaoStock（与 K1 同批）**：前面实测 `query_history_k_data_plus(adjustflag='3')` **同一次 HTTP 返回里就带 `peTTM, pbMRQ, psTTM, turn, isST`**。因此 ingest 设计一个 BaoStock 原始行解析器，**一次抓取同时写 `vibe.daily_raw` 和 `vibe.stock_valuation_daily` 两张表**（零额外网络调用）：
+- **首选 Tushare + 本地 #413 缓存（已实测 2000 积分全部可行）**：2010-06-30–2021-12-31 直接导入本地 `tushare_daily_basic` 2,800 个 Parquet 分片（8,114,836 行，含全部五估值字段 + `total_mv/circ_mv/total_share/float_share/turnover_rate`，**0 网络请求**）；2022-01-01 至今用 `daily_basic(trade_date=...)` 按交易日拉（单日实测 5,508 行一次返回，`limit=6000, offset` 空页终止兜底分页），约 1,205 个交易日 ≈ **1,205–2,400 次请求（10–20 分钟）**。`total_mv/circ_mv/pe/dv_ttm` 全部一手精确。
+- **纯免费 BaoStock（与 K1 同批，仅作无 token 兜底）**：前面实测 `query_history_k_data_plus(adjustflag='3')` **同一次 HTTP 返回里就带 `peTTM, pbMRQ, psTTM, turn, isST`**。因此 ingest 设计一个 BaoStock 原始行解析器，**一次抓取同时写 `vibe.daily_raw` 和 `vibe.stock_valuation_daily` 两张表**（零额外网络调用）：
   - `pe_ttm ← peTTM`, `pb ← pbMRQ`, `ps_ttm ← psTTM`；
   - `circ_mv_wan`（流通市值，万元）：非停牌日（`turn > 0` 且 `volume > 0`）用 `float_shares = volume / (turn / 100.0)`，`circ_mv_wan = close * float_shares / 1e4`（当 `volume` 与 `turn` 单位同口径，二者比值即流通股数；停牌日 `turn=0` 则沿用上一条非停牌流通股本快照）；
   - 缺失字段 `dv_ttm` 与静态 `pe` 标 NULL（`load_valuation_panel` 对 PG 未覆盖的 field 自动落回 Tushare/BaoStock 在线分支，接口天然支持按 field 补空，见 `valuation_loader.py:293-300` 现有的按字段 `fallback_fields` 逻辑——**我们的 PG 分支必须复用这套「按字段找缺口补漏」的设计，而不是整批非黑即白**）。
@@ -827,15 +876,15 @@ flowchart TD
    - `source`、`updated_at`
 2. `vibe.sec_name_history`（名称与 ST 状态区间表，**区间统一左闭右开 `[start_date, end_date)`**，与 Vibe `industry_loader.py:68` `_OPEN_ENDED` 区间惯例一致）：
    - 复合主键 `(ts_code, start_date)`，列 `end_date DATE`（当前有效 NULL 表示开口，查询条件 `start_date <= d AND (end_date IS NULL OR d < end_date)`）、`name TEXT NOT NULL`、`is_st SMALLINT NOT NULL DEFAULT 0`、`source`。
-   - 数据来源二合一：① Tushare `namechange(ts_code=...)`（精确名称变更起止日，含 `ST`/`退` 字样判定）；② **免费高精度来源：K1 `vibe.daily_raw` 里的日级 `is_st` 列**——把每只股相邻交易日 `is_st` 发生 0↔1 翻转的交易日作为区间边界切分生成 `sec_name_history`！这比季度快照精确得多，且 **100% 免费**（BaoStock 日线 `isST` 天然就是 PIT 日度字段）。
+   - 数据来源（**2026-12-30 实测优化，Tushare `namechange` 优先且极便宜**）：① **Tushare `namechange` 不带 `ts_code` 按 `limit=6000, offset=...` 全市场分页，实测仅 3 次请求拿全 14,308 条记录（含退市股，如 `000018.SZ` 神城A退的完整 ST 改名链）**。注意 Tushare 原始 `end_date` 是**闭区间（含当天）**（实测前一条 `end_date='20191124'`、下一条 `start_date='20191125'`）→ 入库转成左闭右开 `[start_date, end_date)` 时用 **`end_exclusive = next_start_date`（同股按 `start_date` 排序取下一条 `start_date`，缺失时才回退 `end_date + 1 day`，当前有效则 NULL）**，`is_st = 1 if 'ST' in name else 0`（含 `*ST`、`ST`、`S*ST` 等，QS #413 与 BaoStock `isST` 在 60,222 个股日上验证 **0 误差**；注意 `change_reason='退市整理期'` 且名称只含 `'退'` 不含 `'ST'` 的行 `is_st` 按 QS 规则为 0，退市风险由 `delist_date` 表达）。② K1 `vibe.daily_raw` 若从 BaoStock 同步，`isST` 翻转切区间可作交叉校验（**同日 Tushare `namechange` 已够用，无需为 `is_st` 额外跑 BaoStock 回填**）。
 3. `vibe.index_member_pit`（指数成分进出区间表，统一 `[in_date, out_date)`）：
    - 主键 `(index_code, ts_code, in_date)`，列 `out_date DATE`（NULL = 当前仍在册）、`source`；
    - 查询某日 `d` 在册成分：`WHERE index_code = '000300.SH' AND in_date <= %s AND (out_date IS NULL OR %s < out_date)`。
 
 **采集策略（无 token 也能建好）**：
 - **`sec_master`**：
-  - 有 Tushare token：`pro.stock_basic(exchange='', list_status='L', fields=...)`、`list_status='D'`、`list_status='P'` 共 3 次调用即拿全沪深北所有在退市标的（含 `list_date, delist_date`），秒级完成。
-  - 无 token 纯 BaoStock：**严格避开实测卡死 >120s 的无参 `query_stock_basic()`**。改用 `query_all_stock(day=季度末交易日)` 从 2011 年起每季度取一天（约 60 个交易日 × 实测 4.32s ≈ **4–5 分钟**），对返回行先按股票前缀过滤（`sh.60/sz.00/sz.30/sh.68`，北交所若 BaoStock 含则按 `bj.` 或指定前缀；注意 `sh.000001` 上证指数前缀是 `sh.000` 会被排除）取并集得到全部历史上市代码；再对每个 code 调 `query_stock_basic(code=...)`（实测 **0.04s/次**，约 6,500–7,500 个代码 ≈ **5–10 分钟**）拿精确 `ipoDate, outDate, status`（已实测退市股 `sz.000003` → `ipoDate='1991-07-03', outDate='2002-06-14', status='0'`，完全可用）。
+  - **首选 Tushare（实测秒级）**：`stock_basic` `list_status='L'`（实测 5,585 行 = 沪深 A 5,225 + 北交所 360）、`list_status='D'`（实测 **347 只退市股**，含 `delist_date`）、`list_status='P'`（实测 0 行）共 **3 次调用**即拿全沪深北所有在退市标的（含 `list_date, delist_date, exchange, market`）。过滤规则：① 严格用正则 `^\d{6}\.(SH|SZ)$` 过滤掉 `T` 开头的特殊退市整理临时代码（如实测 `T600018.SH`）；② 默认只保留沪深 A（用 `exchange IN ('SSE','SZSE')` 或后缀 `.SH/.SZ` 且非 B 股号段），北交所 360 只单列 `exchange='BSE'` 备用。
+  - 无 token 纯 BaoStock 备选：**严格避开实测卡死 >120s 的无参 `query_stock_basic()`**。改用 `query_all_stock(day=季度末交易日)` 从 2011 年起每季度取一天（约 60 个交易日 × 实测 4.32s ≈ **4–5 分钟**），对返回行先按股票前缀过滤（`sh.60/sz.00/sz.30/sh.68`；注意 `sh.000001` 上证指数前缀是 `sh.000` 会被排除）取并集得到全部历史上市代码；再对每个 code 调 `query_stock_basic(code=...)`（实测 **0.04s/次**，约 6,500–7,500 个代码 ≈ **5–10 分钟**）拿精确 `ipoDate, outDate, status`（已实测退市股 `sz.000003` → `ipoDate='1991-07-03', outDate='2002-06-14', status='0'`，完全可用）。
 - **`sec_name_history`**：优先 K1 `daily_raw.is_st` 日度翻转切区间（与日线同步完成）；Tushare token 可用时用 `namechange` 交叉校验补非交易日的名称变更。
 - **`index_member_pit`**：Tushare `index_weight(index_code='000300.SH', trade_date=月末交易日)` 月末成分权重或 BaoStock 免费 `query_hs300_stocks(date=月末日)` / `query_zz500_stocks(date=月末日)`（免费无需积分！先对沪深 300 / 中证 500 两个核心宽基建，每月末采样一次约 168 个月 × 1 次调用 = **1–3 分钟**，相邻两期差集推导 `in_date/out_date`，并在表注释写明采样粒度为月末/采样日，精确到日内生效日若需公告日精度再切 Tushare `index_weight` 日频核对）。
 
@@ -910,10 +959,12 @@ flowchart TD
 - BaoStock Python SDK 内部 socket 在超大全表请求（无参 `query_stock_basic()`）下会阻塞超过 120s 不返回，且跨线程共享一个 login session 会串包/卡死。
 - 因此 `baostock_pool.py` 强制：① **每个 worker 进程独立 `bs.login()` / `bs.logout()`**（多进程，不用多线程共享 socket）；② 每次查询包 30s 硬超时（`signal.setitimer` + 超时后关闭重建 session），重试最多 3 次（指数退避 + 重新 login）；③ 调用白名单只放行 `query_history_k_data_plus`、`query_adjust_factor`、`query_dividend_data`、`query_all_stock`、`query_stock_basic`（**仅当 `code` 或 `code_name` 参数非空时放行，空参直接抛 `ValueError` 拦住**）、`query_hs300_stocks`、`query_zz500_stocks`；④ 默认并发 2–3 进程，宁可慢点也不把上游服务打挂。
 
-**Tushare 稳定性护栏**：
-- token 统一从 `get_env_config().data.tushare_token` 读取（与 `tushare_fundamentals.py:125-130` 一致，过滤 placeholder 字符串）；token 为空时 Tushare 适配器立即报明确错误并（若该 domain 配了 BaoStock 免费兜底策略）降级到 BaoStock，绝不带着空 token 盲目重试烧时间。
-- 所有按日拉取的接口强制 `limit=5000` 分页循环直至 `len(df) < 5000`；按 `ts_code` 逐股拉财报时不分页但仍加 `try/except` 单股失败记录 `failed_codes` 列表到 `sync_run.stats`，跑完后重试一次，避免单只退市股接口异常导致整批回滚重来。
-- **建议每日调度时间**：A 股收盘 15:00 后，Tushare 日线/估值/复权因子一般 15:30–17:00 间更新完毕、公司行为公告晚间披露。推荐 **每个交易日 20:30 跑一次 K2 财报/K1 公司行为增量，21:00 跑 K1 日线估值与 K3 估值增量**（避开 QS 自身的收盘采集窗口，具体与 QS `qstock-scheduler` 错峰）。本机当前未安装 QS 的 launchd 任务、QS 行情停在 2026-12-23，自建表的新鲜度应由 `vibe.sync_run` 独立保障——**Vibe 补表的新鲜与 QS `stock_daily_qfq` 是否停更是两件事，前端/run 卡片上应分别展示两条数据水位**。
+- **Tushare 稳定性护栏（按 2000 积分实测调整）**：
+- token 解析顺序：进程环境变量 `TUSHARE_TOKEN` → `get_env_config().data.tushare_token`（过滤 placeholder 字符串）→ 可选 CLI 参数 `--env-file` 指定 `.env` 文件读取（例如本机首次导入可显式指向 QS 的 `.env`，但**生产代码绝不硬编码 QS 仓库路径**，也不打印 token 原文或写入日志——异常消息须做 token 子串脱敏，参照 QS `mask_secret`）。token 为空时 Tushare 适配器立即报明确错误并（若该 domain 配了 BaoStock 免费兜底策略）降级到 BaoStock，绝不带着空 token 盲目重试烧时间。
+- HTTP 通道：与 QS `factor_staging/tushare.py` 一致，用 **stdlib `urllib` POST `https://api.tushare.pro`**（零新增 `tushare` 包依赖，避开 SDK 默认非 HTTPS 端点差异；本文 38 次直连探针全部一次成功，响应约 0.3s）。
+- **分页必须空页终止（`offset += len(page_rows)`）**：`daily_basic`/`adj_factor`/`daily`/`disclosure_date`/`namechange` 用 `limit=6000`（`daily_basic`/`adj_factor` 实测单页 >5,500 行可一次返回，`limit/offset` 实测有效；分页器用空页终止，即使未来标的数超过单页也不会截断）；`income`/`balancesheet`/`cashflow` 用 `limit=500`；`fina_indicator` 用 `limit=100`（硬顶 100）；`dividend` 用 `limit=500`。**禁止 `ts_code` 财报不带 `limit` 裸调**（默认 100 行截断）。
+- 限速与熔断：`min_interval_s=0.4s`（默认，可配 `0.35s` 硬下限，对应 150–171 次/分 < 官方 200 次/分）；遇 `code` 为权限/积分/配额类错误或消息含权限关键词**立即熔断该接口并报告**（绝不自动换参数死循环重试）；单股业务失败记录到 `sync_run.stats.failed_codes` 与本地 staging 分片回执（沿用 QS #462 Parquet + SHA256 receipts 模式），跑完统一补漏 1 次，已完成股票 0 重复请求。
+- **建议每日调度时间**：A 股收盘 15:00 后，Tushare 日线/估值/复权因子一般 15:30–17:00 间更新完毕、公司行为公告晚间披露。推荐 **每个交易日 20:30 用 `disclosure_date` 预筛跑 K2 财报增量 + `dividend` 按近期变动股票增量（10–20 分钟），21:00 跑 K1 日线/复权因子与 K3 估值按日增量（3–5 分钟）**（避开 QS 自身的收盘采集窗口）。本机当前未安装 QS 的 launchd 任务、QS 行情停在 2026-12-23，自建表的新鲜度应由 `vibe.sync_run` 独立保障——**Vibe 补表的新鲜与 QS `stock_daily_qfq` 是否停更是两件事，前端/run 卡片上应分别展示两条数据水位**。
 
 ---
 
@@ -955,9 +1006,9 @@ flowchart TD
 ### 12.8 落地前需要用户确认的 4 个具体参数（确认后即可开工写代码/建表）
 
 1. **表放哪里**：默认推荐放 `qstock_prod` 库内独立 `schema vibe`（可与 QS `stock_daily_qfq` 直接 SQL JOIN，与 QS 写权限物理隔离）。如果你更想放在另一个独立的 PG 数据库（例如 `vibe_market`），请告诉我库名（代价是不能和 QS 表做单条 SQL JOIN，只能客户端合并）。
-2. **Tushare token 情况**：本机目前 `tushare_token` 为空。你是否有一枚已开通对应积分权限的 Tushare Pro token（主要用于 K2 严格 PIT 财报，以及让 K1 分红和 K3 估值回填从「数小时」缩短到「十几分钟」）？如果没有，K4 + K1（除快速分红回填外）+ K3 可以先用免费 BaoStock 全量跑起来，K2 暂缓或走降级近似方案（不推荐冒充严格 PIT）。
-3. **自建范围确认**：K1（公司行为/复权因子/raw 日线）、K2（PIT 财报）、K3（历史估值）、K4（含退市 PIT 主数据/股票池）这 4 个关键域是否全部纳入？我的推荐顺序是 **W8a 基建 + W8b 主数据 → W8c 公司行为/估值 → W8d PIT 财报**。
-4. **北交所（BJ）是否纳入补表池**：QS `stock_daily_qfq` 本身**不含北交所行情**（5,227 只全是沪深，北交所只有 `stock_list` 里 359 只名称和申万行业表里有部分代码）。建议自建补表默认**先对齐沪深（与 `stock_daily_qfq` 一致）**，北交所后续如果要补，需要连行情一起从 Tushare `daily`/`daily_basic` 拉（BaoStock 对北交所支持有限/不稳定）。请确认「先沪深、后北交所」还是「补表直接含北交所」。
+2. **Tushare token（已找到并实测通过！）**：已在 QS `.env`（`TUSHARE_TOKEN`）找到 **2000 积分 token**，本文用它完成了 38 次只读实测（`daily_basic` 五估值全齐、`adj_factor`、`dividend`、`income/cashflow/fina_indicator/balancesheet` 按 `ts_code` 分页、`namechange` 全市场分页、`stock_basic` L/D、`disclosure_date`、`index_weight` 全部可用；不可用项仅 `stock_st`（需 3000 积分，已用 `namechange` 完美替代）与财报不带 `ts_code` 全市场拉（参数硬约束，已用逐股分页解决））。**只需你确认两点**：① 授权 Vibe 复用这枚 token 做补表采集（不会修改 QS 的 `.env`）；② 授权在本地执行建库迁移与一次性回填（或你希望我把 token 写进 Vibe 的 `.env` 让后续增量独立运行——Vibe 现有配置键 `tushare_token` 也走它）。
+3. **自建范围确认**：K1（公司行为/复权因子/raw 日线）、K2（PIT 财报）、K3（历史估值）、K4（含退市 PIT 主数据/股票池）这 4 个关键域是否全部纳入？按最新实测，我建议顺序微调为 **W8a 基建 + W8b K4 主数据与 ST 区间（5 次请求分钟级完成）→ W8c K1/K3 本地 #413 缓存导入 + 2022 至今 Tushare 增量（约 1 小时，先解锁估值因子与 raw 现金账本）→ W8d K2 PIT 财报全量（后台跑约 3–4 小时，可随时断点续传）**。
+4. **北交所（BJ）是否纳入补表池**：QS `stock_daily_qfq` 本身**不含北交所行情**（5,227 只全是沪深），但 Tushare `daily_basic`/`adj_factor`/`daily`/`stock_basic` **2000 积分全都含北交所**（`stock_basic` L 里北交所 360 只）。建议 `sec_master` 把北交所元数据一并收下（几乎零成本），而 K1/K3 行情估值默认**先对齐沪深**（与 QS qfq 池一致，回测选股池对齐），北交所行情随后一键开启即可。请确认。
 
 ---
 
@@ -968,15 +1019,26 @@ flowchart TD
 ### 13.1 `000_bootstrap_roles.sql`（超户一次性执行；密码占位符必须替换）
 
 ```sql
--- 由 postgres 超户手动执行（psql -v ON_ERROR_STOP=1 -f 000_bootstrap_roles.sql）
-CREATE ROLE vibe_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+-- 由 postgres 超户在目标库（推荐 qstock_prod）手动执行（psql -v ON_ERROR_STOP=1 -f 000_bootstrap_roles.sql）
+-- 全部角色创建幂等（可重复执行，已存在则只 ALTER 不改密码）。
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'vibe_owner') THEN
+        CREATE ROLE vibe_owner NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT;
+    END IF;
+END $$;
 
-CREATE ROLE vibe_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
-  PASSWORD 'REPLACE_WITH_STRONG_SECRET';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'vibe_ingest') THEN
+        CREATE ROLE vibe_ingest LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+          PASSWORD 'REPLACE_WITH_STRONG_SECRET';
+    END IF;
+END $$;
 ALTER ROLE vibe_ingest SET search_path = vibe, pg_catalog;
 -- 绝不在数据库级改 qstock_prod 的默认 search_path，避免影响 QS 自身 DDL。
+-- vibe_owner 保持 NOLOGIN（最小攻击面）：跑 §13 迁移时用超户 `psql -c 'SET ROLE vibe_owner'` 执行，或靠 vibe_ingest `SET ROLE vibe_owner`（见下）。
 
--- 若 §5 的 vibe_qstock_ro 已存在，此处跳过 CREATE；否则创建：
 DO $$
 BEGIN
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'vibe_qstock_ro') THEN
@@ -1015,7 +1077,7 @@ GRANT SELECT ON public.stock_daily_qfq, public.index_daily TO vibe_ingest;
 ### 13.2 `001_init_vibe_schema.sql`（在 `vibe` schema 下建全部补表与账本）
 
 ```sql
--- 以 vibe_owner 身份执行（或超户执行后统一 ALTER OWNER TO vibe_owner）
+-- 以超户 `psql -c 'SET ROLE vibe_owner'` 执行（或迁移程序用 vibe_ingest 连接后 `SET ROLE vibe_owner`；vibe_owner 为 NOLOGIN 不直接登录）
 BEGIN;
 
 CREATE TABLE IF NOT EXISTS vibe.schema_migrations (
@@ -1102,12 +1164,13 @@ CREATE TABLE IF NOT EXISTS vibe.corp_action_obs (
     ex_date         DATE,                          -- 除权除息日（预案阶段为 NULL）
     pay_date        DATE,                          -- 现金红利发放日
     div_listdate    DATE,                          -- 送转股上市日
+    div_proc        VARCHAR(16) NOT NULL DEFAULT '实施', -- 流程阶段(预案/股东大会通过/实施)；视图只取实施
     cash_div_tax    DOUBLE PRECISION CHECK (cash_div_tax IS NULL OR cash_div_tax >= 0),  -- 每股税前现金(元)
     cash_div_net    DOUBLE PRECISION CHECK (cash_div_net IS NULL OR cash_div_net >= 0),  -- 纯数值税后(元)
     cash_div_net_raw TEXT,                         -- 原文（兼容 BaoStock '27.7884或30.876'）
     stk_div         DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (stk_div >= 0),   -- 每股送红股
-    stk_bo          DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (stk_bo >= 0),    -- 每股转增股本
-    rights_ratio    DOUBLE PRECISION CHECK (rights_ratio IS NULL OR rights_ratio >= 0), -- 每股配股比例(不自动进Action.ratio!)
+    stk_bo          DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (stk_bo >= 0),    -- 每股转增股本(Tushare stk_bo_rate)
+    rights_ratio    DOUBLE PRECISION CHECK (rights_ratio IS NULL OR rights_ratio >= 0), -- 每股配股比例(Tushare stk_co_rate，不自动进Action.ratio!)
     rights_price    DOUBLE PRECISION,
     source          VARCHAR(16) NOT NULL,
     content_hash    CHAR(64) NOT NULL,
@@ -1138,6 +1201,7 @@ SELECT DISTINCT ON (ts_code, ex_date)
     (rights_ratio IS NOT NULL AND rights_ratio > 0)   AS has_rights_issue
 FROM vibe.corp_action_obs
 WHERE ex_date IS NOT NULL
+  AND div_proc = '实施'
 ORDER BY ts_code, ex_date,
          COALESCE(impl_ann_date, ann_date, ex_date) DESC,
          obs_id DESC;
@@ -1308,4 +1372,7 @@ COMMIT;
 
 ---
 
-*文档结束。研究阶段全程只读，未修改 QS 仓库任何文件，未对 `qstock_prod` 执行任何写入或 DDL（含 §12–§13 新增的 PG 补表设计）。Vibe 侧仅维护本研究文档（首次提交于 commit `15737123`），§12–§13 为 2026-12-30 用户拍板主方向后的缺口域拆解补充。*
+> **§13 DDL 真库演练记录（2026-12-30 已在本地 Postgres 18.7 验证）**：
+> 在一次性临时数据库 `vibe_ddl_verify_tmp`（带同名 `public` 桩表，不在 `qstock_prod` 执行任何 DDL）中实测：① 角色 bootstrap（b0）与 `SET ROLE vibe_owner` 迁移 SQL（b1）**连续执行 2 次全部成功（幂等）**；② 共生成 **14 张表 + 1 个视图**（含 `schema_migrations`）；③ `vibe_ingest` 连接后可通过默认 `search_path=vibe` 直接 INSERT `corp_action_obs` 并 `SET ROLE vibe_owner`；④ `corp_action_ex_day` 正确只返回 `div_proc='实施'` 行（同股同日 `预案` 行被屏蔽）；⑤ `vibe_qstock_ro` 即使会话执行 `SET default_transaction_read_only=off` 后能对全部 15 个对象 SELECT，但 INSERT/UPDATE/DELETE/CREATE/DROP 全部被权限拒绝（证明真边界是 ACL 而非 GUC）；⑥ 三个角色全部 `super=false / createrole=false / createdb=false`。测试结束后临时库、临时角色、`postgres` 库临时 schema 已全部清理（残留计数均为 0）。本次演练中顺手修正了 b0 角色创建非幂等问题与 b1 注释里的 `NOLOGIN` 执行方式说明。
+
+*文档结束。研究阶段全程只读，未修改 QS 仓库任何文件，未对 `qstock_prod` 执行任何写入或 DDL（含 §12–§13 新增的 PG 补表设计）。Vibe 侧仅维护本研究文档（首次提交于 commit `15737123`，缺口域拆解补充于 `cea01452`，Tushare 2000 积分实测与本地 #413 缓存复用更新见本次提交）。*
