@@ -21,7 +21,7 @@
 | 4. 公司行为 | **不具备**（`stock_qfq_event` 仅 81 个重锚乘子、无分红金额/送转比/pay_date，且仅覆盖 20261207 后；raw 仅 13 个交易日） | **不接 qstock_prod**，保留 Vibe 现有 Yahoo/config/Tushare 公司行为与复权链 | 不改 `paper/corporate.py`；`backtest` 用 qfq 序列隐式吸收除权跳空且禁止重复计股息 | 保持现状 |
 | 5a. 财务三表（含 PIT） | **严格 PIT 不具备**（`report_date_ms` 中位滞后 365 天、原地 UPSERT 销毁重述前值、2019Q1 起、科目少）；QS 分支上的 PIT 代码逻辑可参考，但它本身吃的是 Tushare Parquet 而非这三张表 | **已拍板只选路 A：回测严格 PIT 唯一主源自建 `vibe.fin_*` 四表（K2，Tushare 源）**，不接 QS fuyao 三表桥 | 新建 `PgFundamentalProvider`（实现 `_query_pit_cut` + `describe_table`，吸收 QS `FinancialStatementIndex` 规则）替换 `engines/base.py:565` 硬编码 provider；保留 `fin_report_disclosure` 小表（`disclosure_date` 31 次请求）供 K2 自身每日增量预筛与 `f_ann_date` 对拍 | 回测严格 PIT 只走 K2；QS fuyao 三表不进回测，仅按 §6.5 作 LLM 非 PIT 展示 |
 | 5b. 估值 | ① 个股：QS 无历史日频估值（`market_snapshot` 本质是**看盘实时快照**，非日频估值表，禁止回补）；② 申万板块：QS `market_boards` 是申万 L1/L2 指数**行情**（无 PE/PB），`sw_board_valuation` 是申万官网每日分析估值（含 PE/PB/股息率，但当前仅 5 天） | **个股日频估值**自建 `vibe.stock_valuation_daily`（K3，Tushare `daily_basic`）；**宽基指数估值**用 Tushare `index_dailybasic`（doc 327，自建小表 `vibe.index_valuation_daily`，37 个宽基）+ **申万板块估值**只读视图 `vibe.sw_board_valuation` 零复制映射 QS 表（历史由 QS 季度窗口回补） | 个股 `load_valuation_panel` 本地优先（K3）；指数/板块估值不进个股 `val:*` 面板，单独查询接口（K7） | 保持现状 |
-| 5c. 申万行业分类（含 PIT） | 可接 as-of 近似（`sw_industry_class` 12,929 行含 L3 生效日期史，无 `out_date`；多版本名称混合） | 可选 `provider='qstock'` 区间映射（next `effective_date` 为隐含右开边界） | `industry_loader`（新增 `provider` 参数，避免与 `src='SW2021'` 混淆）+ `attach_cn_sector` 显式回退 | 默认 `'tushare'`，opt-in |
+| 5c. 申万行业分类（含 PIT） | QS 的 `sw_industry_class` 取自申万官网 Excel，更新滞后（实测快照停在 `2026-12-11 16:40:48`，`effective_date` 最大 `2026-10-14`），且无 `out_date` | **改用 Tushare `index_member_all`（doc 335）自建 PIT 成分与行业目录物理表**（`vibe.sw_industry_member` / `sw_industry_dict`，保留同名视图 `vibe.sw_industry_class`/`sw_industry_meta`），**不再读 QS `sw_industry_class`** | `industry_loader` 加可选预取 `membership` 注入参数（PIT 打标签计算零分叉）+ 薄 PG 读取函数 | **默认 Tushare（本地 PG 优先）**，消除在线超时静默返回全 NaN 的降级陷阱（K8） |
 
 ### 为什么不选另外两条路线（用数据说话）
 
@@ -359,6 +359,8 @@ flowchart TD
 
 ### 6.7 域 5c：申万行业分类（Industry Classification，含 PIT）——**可选 `provider='qstock'` 区间映射，默认 Tushare**
 
+> **后续决策更新（2026-12-30，用户拍板 5c）**：QS 的申万 Excel 成分更新滞后且缺 `out_date`，用户指定**直接从 Tushare doc 335（`index_member_all`）取申万行业分类（含 PIT）**。定稿改为**自建物理表 `vibe.sw_industry_member` + `vibe.sw_industry_dict`**（Tushare 源，含真 `in_date/out_date` 与北交所），同名视图改指向这两张表、**不再读 QS `public.sw_industry_class`**；详见 **§12.3 K8**。
+
 - **源表实测**：`sw_industry_class` 12,929 行，`source_system` 全 `'sw'`，PK `(source_system, stock_code, board_code, effective_date)`，覆盖 **5,934** 只股、**553** 个 `board_code`（**全部是 L3 三级码**，12,929/12,929 join meta 均为 level=3），`effective_date` 为 `date` 类型（ISO `'1990-01-01'.. '2026-10-14'`），**无 `out_date`**。3,914 只股票有多行历史（如 `000001`：`440101` 自 1991-04-03 → `480101` 自 2014-02-21 → `480301` 自 2021-07-30）。`sw_industry_meta` 796 行（`industry_code char(6), name text, level smallint`：level 1=38 码、2=197、3=561），全部 `board_code` join `meta.industry_code` 失配为 0，同一 `(stock_code, effective_date)` 多 board_code 组数为 0。`stock_list` 中 5,583 股有 **5,575** 只在 sw 表中（8 只完全无行业行）。
 - **映射算法（复刻 QS 官方 as-of 语义）**：
   - 按 `stock_code` 分区、`ORDER BY effective_date, board_code` 排序，用窗口函数 `lead(effective_date)` 取下一行生效日：`in_date = effective_date`，`out_date = next_effective_date`（最后一行 `out_date = None` 表示开放区间）。这与 QS `_SW_CLASS_AS_OF_SQL`（`WHERE effective_date <= d ... ORDER BY effective_date DESC, board_code DESC` 取首行，`QS read_model/repository.py:742-763`）在半开区间 `in_date <= d < out_date` 下等价。
@@ -671,7 +673,7 @@ flowchart TD
 | **60 分钟前复权线（`20260101` 起，沪深）** | **视图** `vibe.minute60_qfq`（loader 另做按日缺口动态回退） | `public.stock_minute60_qfq`（QS 033/034 表，零复制） | QS 已有表只建视图，loader 在 `vibe` 视图之上做 DB 完整日 + 在线回退拼接（见 §12.3 K6） |
 | **指数日线**（上证 `000001`、沪深 300 `000300` 基准等） | **视图** `vibe.index_daily` | `public.index_daily` | **零复制** |
 | **交易日历（A 股 / 港股 / 美股）** | **物理表** `vibe.trade_calendar` + Vibe 自带 `exchange_calendars`（运行时） | `vibe.trade_calendar` 为物理表：每个自然日一行（每年完整 365 / 闰年 366 行），三列 `is_open_a`（Tushare `trade_cal` `SSE`）、`is_open_hk`（`hk_tradecal`，**半日市也是 1**）、`is_open_us`（`us_tradecal`，半日市也是 1，实测 2000 积分有权限）；Vibe 运行时内存日历仍走 `exchange_calendars` 保持 `calendar_version` 不变 | **升级原决策为物理表**（见 §12.3 K5）：`index_daily` 只有已发生且已入库的 A 股日期、无未来日期（且本机停在 20261223），QS 也无港/美股日历；物理表仅 **13,879 行（<2 MB）**，与 QS 指数行情零重复 |
-| **申万行业分类（个股归属 + 板块名称）** | **视图** `vibe.sw_industry_class` / `vibe.sw_industry_meta` | `public.sw_industry_class` / `public.sw_industry_meta` | **零复制**，不另建行业成分表 |
+| **申万行业分类（个股 PIT 归属 + L1/L2/L3 目录）** | **物理表** `vibe.sw_industry_member` / `vibe.sw_industry_dict`（~8,094 / 511 行，极轻），对外视图 `vibe.sw_industry_class` / `vibe.sw_industry_meta` 指向这两张表 | Tushare `index_member_all`（doc 335）+ `index_classify`（`src='SW2021'`） | QS 的 Excel 来源表停在 2026-12-11 滞后严重且缺 `out_date`，**不复制也不读它**；Tushare 全量仅 5 次请求 3 秒刷新 |
 | **证券主数据**（含退市股、上市/退市日、交易所、板块） | **物理表** `vibe.sec_master` + **统一视图** `vibe.stock_master` | `sec_master` 物理表**按 Tushare `stock_basic`（doc_id=25）17 字段 1:1 建模**（L/D/P/G/UN 全状态，沪深北含退市股）；`stock_master` 视图在 `sec_master` 基础上关联 QS `public.stock_list` 补 QS 对照与标准 `stock_code` | **不另建只有 code+name 的重复表**：QS `stock_list` 缺退市股、`list_date/delist_date`，权威性不够，不能当主表；`stock_list` 原表留给 QS 自己用，视图直接 LEFT JOIN 不拷数据 |
 | **ST / 改名历史（PIT）** | **物理表** `vibe.sec_name_history` | Tushare `namechange` 全市场分页（含退市股） | QS 无此表，零重复 |
 | **全历史未复权日线（raw）** | **物理表** `vibe.daily_raw` | 2010–2021 本地 #413 BaoStock/Tushare raw 分片 + 2022 至今 Tushare `daily` 全市场（含北交所与退市股） | **不与 QS 重复**：QS `stock_daily_raw` 只有 2026-12-07 起 **13 个交易日**的内部冻结窗数据，不是全历史表；Vibe 不读它也不搬它 |
@@ -1222,9 +1224,47 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
     - 请求量与耗时：一级行业每季度约 1,900 行（**1 页搞定**），二级行业每季度约 8,000 行（**4 页**）→ **每个季度仅 5 次请求**，一年约 20 次请求。从 2000 年或 2010 年补到今，只需 **约 350–530 次请求**，按 1.5–2s 间隔加请求耗时 **约 20–35 分钟**就能稳稳拉完全部申万一级/二级历史（比 QS 单日循环几千次请求快且温和得多）。
     - **写入纪律**：写 `public.sw_board_valuation`（唯一键 `(trade_date, board_code)`，走 QS 现有 `upsert_sw_board_valuation` 幂等 upsert）由 **QS 侧脚本/CLI 执行**（建议给 QS 提一个小任务，在 QS CLI 增加一个窗口回补参数或离线脚本，复用 `map_sw_analysis_rows` 与 `upsert_sw_board_valuation`），Vibe **绝不直接写 `public.*`**；日常 T+1 增量继续走 QS 已有的单日 `fetch_sw_board_valuation_day`。跑完后 Vibe 只读视图 `vibe.sw_board_valuation` **自动就有全量历史，零数据搬迁**。
 
+#### K8. 申万行业分类（含 PIT）（5c 专项定稿：改用 Tushare `index_member_all`，doc 335）
+
+**用户拍板与痛点**：原先 QS 从申万官网 Excel 下载落库，库里的数据有延迟（用户估「12 月初」）。只读查 PG 核实：
+- `public.sw_industry_class` 共 12,929 行，`updated_at` 全部停在 **`2026-12-11 16:40:48`**（12 月 11 日，距当前已约 19 天未刷新），最大 `effective_date` 停在 **`2026-10-14`**（12 月的行业调整全部缺失！）。
+- 它只存 `board_code` 的 L3 裸码（L1/L2 要靠字符串截位派生），**没有 `out_date`**（隐含右端有歧义），历史名称混有 SW2014 与 SW2021 两套体系，`sw_industry_meta` 表连 `updated_at` 列都没有。
+
+**Tushare doc 335 `index_member_all` + `index_classify` 在 2000 积分 token 上全量实测（全部 `code=0` 直接可用）**：
+
+1. **`index_member_all`（11 个字段，一次给齐 L1/L2/L3 代码和名称）**：
+   返回字段：`['l1_code','l1_name','l2_code','l2_name','l3_code','l3_name','ts_code','name','in_date','out_date','is_new']`。
+   - **`is_new='Y'`（当前有效归属）**：**一次请求完整返回 5,896 行**（`limit=6000` 同样 5,896 行，本 token 实测**没有 2,000 行截断**）。后缀分布 **SH 2,455 + SZ 3,075 + BJ 366 = 5,896**——**366 只北交所股票 100% 全覆盖**（比 QS 旧 Excel 里的 355 只更全，且代码统一标准 `'920001.BJ'` 无老码问题）！`in_date` 100% 非空，`out_date` 全为 `None`。
+   - **`is_new='N'`（历史已调出归属）**：**一次请求完整返回 2,198 行**（`limit/offset` 分页也实测有效，如 `limit=6000, offset=2000` 返回剩余 198 行）。`out_date` **100% 非空（2,198/2,198）**。
+   - 合并 Y+N 共 **8,094 行**，实测 **`(ts_code, in_date)` 组合键零重复**（PK 直接用 `(ts_code, in_date)` 即可！），且 `is_new` 与 `out_date IS NULL` 关系 100% 自洽（`Y` 无 `out_date` 0 例外，`N` 缺 `out_date` 0 例外）。
+   - **新鲜度碾压 QS**：合并全集最新 `in_date = '20261225'`（12 月 25 日调入）、最新 `out_date = '20261214'`（12 月 14 日调出）——12 月最新申万调整全在里面，比 QS 最大 `effective_date='2026-10-14'` **新了两个多月**！
+   - 代码格式全部直接就是 Vibe 标准格式（个股 `ts_code` 为 `'000001.SZ'`、`'920001.BJ'`，行业 `l1_code` 等为 `'801010.SI'`、`'857831.SI'`），**零代码转换函数**。
+2. **`index_classify(level='L1'/'L2'/'L3', src='SW2021')`（行业目录字典）**：
+   - L1 **31** 个、L2 **134** 个、L3 **346** 个，共 **511** 个行业目录，2000 积分全部可调。
+   - 字段：`['index_code','industry_name','level','industry_code','is_pub','parent_code','src']`（含申万官方 `industry_code` 如 `'110000'` 和层级父子指针 `parent_code`，L1 的 `parent_code` 为 `'0'`）——比 QS 的行业 meta 表信息完整得多。
+3. **三条防坑铁律（Vibe `industry_loader.py:14-32` 源码注释也明确踩过并钉了测试）**：
+   - **不传 `is_new` 时服务端默认只给 `'Y'`**：只拉默认结果等于拿今天的行业归属回贴全部历史，PIT 完全失真。必须**显式拉 `is_new='Y'` 和 `'N'` 两次再合并**。
+   - **严禁给 `index_member_all` 传未文档化的 `src='SW2021'` 参数**：传了会被服务端静默忽略过滤返回空结果；`src='SW2021'` 只在 `index_classify` 里传。
+   - **防 2,000 行截断护栏保留**：官方文档标称上限 2,000 行（当前 token 实测未截断）。同步器仍需保留「若某次响应**恰好**等于 2,000 行则视为疑似截断，用 `index_classify` 拿到 31 个 L1 代码按 `l1_code` 逐个补拉合并」的护栏（31×2=62 次请求也就 30 秒），代码逻辑可直接参考 Vibe 现成 `_fetch_membership_part`（`industry_loader.py:92`）。
+
+**PIT 区间口径与分类学披露（与 Vibe 现有 `industry_loader.py` 完全对齐）**：
+- **区间判定**：半开区间 **`in_date <= d < out_date`**（`out_date IS NULL` 代表仍在该行业，右端开放）；同一股票同日若有多条区间重叠，按 Vibe 现有固定决胜规则：**`in_date` 较晚者胜，若 `in_date` 相同则 `out_date` 较晚（或 NULL 开放）者胜**——结果与 API 返回顺序无关、完全确定。
+- **SW2021 分类学回溯披露**（沿用 Vibe `industry_loader.py:11-14` 原文声明）：`index_member_all` 按 SW2021 分类体系组织，对 2021 版大改版之前的归类存在 taxonomy 上的回溯适用特性（与沪深300历史成分回溯类似的分类口径 caveat，不属于行情/估值数值层面的未来函数）；回测卡片应如实附带此说明。
+
+**Vibe 接入改造（把现有成熟计算函数留下，只换数据源）**：
+- Vibe 的 `agent/backtest/loaders/industry_loader.py` 里 `load_industry_frame_with_coverage` **本来就是调 `index_member_all`**，内部已实现上面完全一致的 `in_date/out_date` PIT 打标签与决胜逻辑（产出 `dates × symbols` 的**行业名称字符串矩阵**，L1/L2/L3 由 `level` 参数选择）。
+- **最小侵入改法**：给 `load_industry_frame_with_coverage` 加一个可选参数 `membership: pd.DataFrame | None = None`——传入时**跳过在线 `_fetch_membership`** 直接使用给定 DataFrame（列名即 `index_member_all` 的列），后续的 `pd.to_datetime(..., format='%Y%m%d')`、过滤与 lexsort 打标签逻辑**一行不改**（同时建议把 `pd.to_datetime` 输入统一兼容已解析的 `DATE` 类型或 SQL 查出来时格式化为 `'YYYYMMDD'` 字符串）。
+- **消除静默降级陷阱（本地 PG 的一大收益）**：现有在线路径一旦 Tushare 接口报错/超时，会进入 `except Exception` 分支打 warning 并**返回全 NaN 矩阵（`coverage=0.0`）**，回测里行业中性因子直接 `requires_sector` 静默跳过（`SkipAlpha`），很难察觉。改成 **PG 本地优先（默认）+ 显式在线回退（可配 `QSTOCK_INDUSTRY_ONLINE_FALLBACK=0` 关闭）** 后：读本地 PG 毫秒级、可缓存（按表 `max(updated_at)` 失效）；PG 无数据且严格模式下直接抛出明确错误，**绝不悄悄把行业标签变成全 NaN**。
+- 调用链：`industry_loader`（`load_industry_frame_with_coverage` 支持注入 `membership`）→ `agent/src/factors/sources.py` `attach_cn_sector` 传入 PG 预取的 membership（或新增 `load_pg_industry_membership()` 薄函数）。
+
+**同步策略（全市场一次仅需 5 次请求，约 3 秒）**：
+- 每次同步拉取：`index_member_all(is_new='Y')` + `index_member_all(is_new='N')` + `index_classify`（L1/L2/L3 三次）= **共 5 次 API 请求**，按 0.4s 间隔约 **2–3 秒完成**。
+- 入库采用**单事务整表快照替换**（两表分别 8,094 行、511 行，极小）：在 `BEGIN ... COMMIT` 中先校验 Y/N 非空、行数在合理区间（如 Y ≥ 5,000、N ≥ 1,000，防上游抽风返回空表导致清库！），再 `DELETE` + 批量 `INSERT`（`vibe_ingest` 对这两表有 `DELETE` 权限）。PostgreSQL 的 MVCC 保证并发查询**要么看到旧快照、要么看到新快照，绝不会读到清空半途的空表**；只有写入角色能执行，只读角色完全无感。
+- **与 QS 表的关系**：QS `public.sw_industry_class` 保持原样不动，**我们不复制它、也不再从它建视图**；对外的 `vibe.sw_industry_class` / `vibe.sw_industry_meta` 视图名称保留（方便外部统一入口），但底层改指我们自己的 Tushare 物理表，绝不产生「两张表两套行业数据不一致」的问题。
+
 ### 12.4 「一般/其他领域」保持现有源的具体边界（防范围蔓延）
 
-1. **申万行业分类（L1/L2/L3 PIT）**：默认保持 `industry_loader.py` 的 Tushare `index_member_all` 链不动。若用户机器不配 Tushare token、又确实需要行业中性化，再启用原方案 §6.7 的 opt-in `provider='qstock'` 读 QS `sw_industry_class`（L3 `board_code` 按 `effective_date` 取最新，明确其 SW2014/2021 混杂历史版本风险，见 W9）。**不新建 `vibe.sw_industry` 表**。
+1. ~~申万行业分类~~（**已在 5c 改判为 PG 自建**，见 §12.3 K8：用户拍板改用 Tushare `index_member_all` 建 `vibe.sw_industry_member` / `sw_industry_dict`，不再用 QS Excel 表做默认，也不再让它只是 opt-in）。行业 PIT 标签仍沿用 `industry_loader.py` 的 Tushare 区间语义与计算函数，只是把数据源从每次在线拉 Tushare 换成本地 PG（在线源作为 PG 不可用时的显式回退）。
 2. **公司财报的 LLM 问答/展示（非回测截面）**：维持原方案 §6.5 下半节（QS 三表只读展示 + `point_in_time=False` 标注 + Eastmoney 兜底）。K2 表建好后，如果 `get_financial_statements` 请求正好命中 K2 已覆盖字段，可加一层 K2 优先并附带真实 `ann_date` 披露日展示（属增量优化，非必须）。
 3. **股票名称与代码搜索**：当日搜索用 QS `stock_list`（5,583 只在市股）已够；若用户搜退市历史股票（如「金田」），可顺带从 `vibe.sec_master` 只读兜底（一行 SQL，不需要任何同步任务改动）。
 4. **分钟行情与日内回测**：继续走 Vibe gateway 现有 verified 分钟源与 `HistoryStore`（`HistoryStore` 对分钟 chunk 的日历/expected_rows 校验就是为这个场景设计的；它的问题只在全市场日线同步，不在分钟缓存）。QS 的 `stock_minute60_*` 表为 0 行，**不在 PG 自建全市场分钟表**。
@@ -1329,6 +1369,7 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 **已拍板生效（本文 §12–§13 已按此定稿更新）**：
 0. ✅ **60 分钟线（用户第 3 条）**：`20260101` 至今窗口接入 QS `stock_minute60_qfq`（只建视图 `vibe.minute60_qfq` 不复制），实现「DB 完整日优先 + 缺口（票、日）粒度动态回退 + 同日日线复权比缩放对齐 qfq + bar_open 标签统一」，完整设计见 §12.3 K6。待用户确认事项：正式环境 `QSTOCK_PG_DSN` 指向的生产实例（本机 5432 快照当前 60m 表为 0 行、日线停在 20261223）；在线回退只走官方源（首选 BaoStock 官方 `frequency=60, adjustflag=3` 严格在 QS 租约互斥下执行；Tushare `stk_mins` 1 次/分钟限频仅作默认关闭的 ≤3 票应急），**明确剔除东财/新浪/腾讯等非官方网页接口**（TPS 低、封 IP 率高，依据 QS 研究文档）。
   - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。（注：在线回退源已按用户随后指示剔除东财等网页源，改用 BaoStock 官方源。）
+- **第 5c 问拍板记录（2026-12-30）**：用户指出 QS 申万 Excel 行业分类有延迟（实测 `updated_at=2026-12-11 16:40:48`、最大 `effective_date=2026-10-14`），指定直接从 Tushare `index_member_all`（doc 335）取申万行业分类（含 PIT）。实测 2000 积分 `is_new=Y` 一次拉 5,896 行（含 366 只 BJ）、`is_new=N` 一次拉 2,198 行（`out_date` 全非空），最新 `in_date=20261225`，`(ts_code,in_date)` 零重复；`index_classify` L1/L2/L3（31/134/346）全可用。定稿：新建 `vibe.sw_industry_member` 与 `vibe.sw_industry_dict` 物理表，视图 `vibe.sw_industry_class`/`sw_industry_meta` 改指这两张表，Vibe `industry_loader` 加预取 `membership` 注入参数并默认 PG 本地优先。
 - **第 5b 问拍板与勘误记录（2026-12-30）**：用户指出 `market_snapshot` 本质是看盘实时快照、`market_boards` 是申万官网申万一级/二级指数行情，并提出板块估值用 Tushare `index_dailybasic`（doc 327）。经 API 实测核实：`index_dailybasic` 字段更丰富（含 `pe_ttm`/股本/两种换手率，比申万多 `pe_ttm`、少 `dividend_yield`），但**只含 37 个宽基指数、不含申万 801 系**（`801010.SI` 实测返回 0 行），且市值单位为**元**、股本单位为**股**（与 `daily_basic` 万元/万股差 10,000 倍），单次上限 **3,000 行**；Tushare `sw_daily` 在 2000 积分下无权限（40203）。定稿：宽基建物理表 `vibe.index_valuation_daily`（`index_dailybasic`），申万 L1/L2 估值只读视图 `vibe.sw_board_valuation` 零复制映射 `public.sw_board_valuation`，历史缺口由 **QS 侧**走申万官网 `index_analysis_report` 接口按**季度窗口 + `page_size=2000` + 间隔 ≥1.5s**回补（实测上游单页可返回 ≥50,000 行，QS 之前 1000 行上限只是客户端 `_PAGE_SIZE=50×_MAX_PAGES=20` 的客户端护栏；官网连续大页抓取约 18 次后出现 15s 超时，故须保守节流，不写 `public` 表从 Vibe 侧写）。
 - **第 5a 问拍板记录（2026-12-30）**：财务三表主源确认自建 K2 四表（Tushare 2000 积分，真实 `f_ann_date` + 多版本 `content_hash` 保留），吸收 QS `FinancialStatementIndex` 的 `report_type='1'`、`f_ann_date` 门控与 TTM 公式；QS PG 里已下载的 fuyao 三表**不进回测**；用户随后明确拍板**「选 A」**，放弃过渡桥方案，不建 `qs_fin_*_quasi` 视图；`vibe.fin_report_disclosure` 小表仅作为 K2 自身的每日增量预筛与披露日对拍表保留。巨潮 `getPrbookInfo` 实测已失效（500），不作为依赖。
 1. ✅ **Tushare token 可使用**：授权复用 QS `.env` 中的 `TUSHARE_TOKEN`（2000 积分）做 Vibe 补表采集。工程落地上采用环境变量/本地非入库配置注入（绝不写进代码仓库；可选在本地 Vibe 私有 `.env` 写一份供定时调度进程独立读取，不改 QS `.env`）。
@@ -1397,7 +1438,6 @@ ALTER DEFAULT PRIVILEGES FOR ROLE vibe_owner IN SCHEMA vibe
 GRANT SELECT ON public.stock_daily_qfq, public.stock_weekly_qfq, public.stock_list,
                public.index_daily, public.collection_log,
                public.income_statement, public.balance_sheet, public.cash_flow_statement,
-               public.sw_industry_class, public.sw_industry_meta,
                public.sw_board_valuation
   TO vibe_owner, vibe_qstock_ro;
 -- 同步侧对账也需要只读 public（同样只读，绝无写权限）
@@ -1818,19 +1858,67 @@ $ddl$;
     END IF;
 END $$;
 
+-- ================= K8 / 5c 申万行业 PIT 成分与目录（源：Tushare index_member_all / index_classify） =================
+CREATE TABLE IF NOT EXISTS vibe.sw_industry_member (
+    ts_code     VARCHAR(10) NOT NULL,            -- '600519.SH' / '920001.BJ' 直接对齐 Vibe
+    in_date     DATE NOT NULL,                    -- 纳入日期（含）
+    out_date    DATE,                             -- 剔除日期（不含，半开区间右端；NULL 表示当前有效）
+    l1_code     VARCHAR(12) NOT NULL,             -- '801010.SI'
+    l1_name     VARCHAR(32) NOT NULL,
+    l2_code     VARCHAR(12) NOT NULL,
+    l2_name     VARCHAR(32) NOT NULL,
+    l3_code     VARCHAR(12) NOT NULL,
+    l3_name     VARCHAR(32) NOT NULL,
+    name        VARCHAR(32),                      -- 成分股简称（上游快照）
+    is_new      CHAR(1) NOT NULL CHECK (is_new IN ('Y', 'N')),
+    source      VARCHAR(16) NOT NULL DEFAULT 'tushare',
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (ts_code, in_date),               -- 实测全量 8,094 行零重复
+    CONSTRAINT chk_sw_member_out CHECK (out_date IS NULL OR out_date >= in_date)
+);
+CREATE INDEX IF NOT EXISTS idx_sw_member_l1_pit ON vibe.sw_industry_member (l1_code, in_date, out_date);
+CREATE INDEX IF NOT EXISTS idx_sw_member_pit_window ON vibe.sw_industry_member (in_date, out_date);
+COMMENT ON TABLE vibe.sw_industry_member IS '申万SW2021行业PIT成分区间[Tushare index_member_all]：Y/N合并整表事务快照替换；规则in_date<=d<out_date';
+
+CREATE TABLE IF NOT EXISTS vibe.sw_industry_dict (
+    src           VARCHAR(16) NOT NULL DEFAULT 'SW2021',
+    level         VARCHAR(4)  NOT NULL CHECK (level IN ('L1', 'L2', 'L3')),
+    index_code    VARCHAR(12) NOT NULL,            -- '801010.SI'
+    industry_name VARCHAR(32) NOT NULL,
+    industry_code VARCHAR(12) NOT NULL,            -- 申万官方分类编码 '110000'
+    is_pub        CHAR(1),
+    parent_code   VARCHAR(12),                    -- 父级 index_code（L1 为 '0'）
+    updated_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (src, level, index_code)
+);
+COMMENT ON TABLE vibe.sw_industry_dict IS '申万SW2021行业目录字典[Tushare index_classify]：L1/L2/L3三级共511个行业';
+
 CREATE OR REPLACE VIEW vibe.sw_industry_class AS
-SELECT CASE WHEN s.stock_code LIKE '6%' THEN s.stock_code || '.SH'
-            WHEN s.stock_code LIKE '4%' OR s.stock_code LIKE '8%' OR s.stock_code LIKE '92%'
-              THEN s.stock_code || '.BJ'
-            ELSE s.stock_code || '.SZ' END AS ts_code,
-       btrim(s.board_code) AS board_code,
-       s.effective_date
-FROM public.sw_industry_class s
-WHERE s.source_system = 'sw';
+SELECT m.ts_code,
+       substring(m.ts_code from 1 for 6) AS stock_code,
+       m.l3_code,
+       m.l3_name,
+       m.l1_code,
+       m.l1_name,
+       m.l2_code,
+       m.l2_name,
+       m.in_date,
+       m.out_date,
+       substring(m.l3_code from 1 for 6) AS board_code,   -- 兼容旧视图列名：L3 裸码
+       m.in_date AS effective_date                         -- 兼容旧视图列名：即纳入日期
+FROM vibe.sw_industry_member m;
 
 CREATE OR REPLACE VIEW vibe.sw_industry_meta AS
-SELECT btrim(s.industry_code) AS industry_code, s.name, s.level
-FROM public.sw_industry_meta s;
+SELECT d.index_code,
+       d.industry_name AS name,
+       CASE d.level WHEN 'L1' THEN 1 WHEN 'L2' THEN 2 ELSE 3 END AS level_num,
+       d.level,
+       d.industry_code,
+       d.parent_code,
+       d.src
+FROM vibe.sw_industry_dict d;
+
+GRANT SELECT, INSERT, UPDATE, DELETE ON vibe.sw_industry_member, vibe.sw_industry_dict TO vibe_ingest;
 
 CREATE OR REPLACE VIEW vibe.stock_master AS
 SELECT m.ts_code,
@@ -1977,3 +2065,8 @@ GRANT SELECT ON vibe.fin_report_disclosure TO vibe_qstock_ro;
 - 核对 `public.sw_board_valuation` 现有索引（只读查 `pg_indexes`）：已有 `(trade_date, board_code)` 唯一索引、`(trade_date)` 索引和 **`(board_code)` 单列索引 `idx_sw_board_valuation_code`** → 视图用裸码 `WHERE board_code='801010'` 过滤有现成索引可用，无需 QS 加索引。
 - `vibe.index_valuation_daily` 插入实测 Tushare `000001.SH` 2025-06-30 行（`total_mv=66,481,760,457,704` 元），生成列 `total_mv_wanyuan` 正确算出 `6,648,176,045.7704` 万元；`WHERE ts_code=... AND trade_date >= ...` 关闭 Seq Scan 下走索引；`vibe_ingest` 可 INSERT/UPDATE，`vibe_qstock_ro` 写入被 ACL 拒绝。
 - 撤掉只读角色对 `public.sw_board_valuation` 底表的直接 SELECT 权限后，通过 `vibe.sw_board_valuation` 视图仍正常读出（`ts_code='801010.SI'`、`trade_date_iso` 正确）；临时数据库与角色清理后残留为 0。
+
+#### 5c 行业分类 K8 DDL 临时库演练记录（2026-12-30，非 `qstock_prod`）
+
+- 更新后的 `b0` + `b1` 在临时库连跑两遍（幂等）通过，**临时库里故意不创建 `public.sw_industry_class` 与 `public.sw_industry_meta` 表**，验证新视图对 QS 旧行业表实现 100% 零依赖（b0 中也已移除对这两张表的 SELECT 授权）。
+- 模拟 `vibe_ingest` 单事务快照替换（`DELETE` + `INSERT`）：写入沪深 `'000001.SZ'`（银行）与北交所 `'920001.BJ'`（电子/面板）样本，关闭 Seq Scan 下 `WHERE ts_code=...` 走索引；只读角色 `vibe_qstock_ro` 通过视图 `vibe.sw_industry_class` 读出 `('920001.BJ', '920001', '850831', '电子')`，通过 `vibe.sw_industry_meta` 读出层级名映射；只读角色尝试 `DELETE` 被 ACL 拒绝。演练后临时库与角色清理残留为 0。
