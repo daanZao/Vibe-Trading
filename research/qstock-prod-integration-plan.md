@@ -1048,52 +1048,77 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 - **查询索引铁律与日线一致**：loader SQL 必须用 `WHERE stock_code = ANY(%s) AND trade_date >= %s AND trade_date <= %s`（原生列条件，PG 规划器在 PK `(stock_code, trade_date, bar_time)` 与 `idx_stock_minute60_qfq_date(trade_date)` 之间按统计信息选最优索引；临时库演练已确认不走全表 Seq Scan），**禁止只按计算列 `ts_code` 或 `trade_date_iso` 过滤**（无法下推）。`trade_date` 是字符串，传 `'20260101'` 格式 `'YYYYMMDD'`（字符串比较等价于日期比较）。
 - 角色权限：`b0` 角色脚本里对 `public.stock_minute60_qfq` 的 `GRANT SELECT` 也放在 `IF to_regclass(...) IS NOT NULL` 守卫里（若 QS 还没跑 033 就先跑 b0，补跑 QS 033 后重跑一次 b0 即可，幂等）。
 
-**K6.3 「数据库有没有 / 全不全」的判定：用集合 SQL 按（票、日）判定，绝不只看有没有行**
+**K6.3 「数据库有没有 / 全不全」的判定：先用日线成交事实豁免「本就没交易」的日子，绝不盲目触发外部请求**
 
 请求窗口 `[start_date, end_date]`、请求股票集合 `S`（已剔除 `.BJ`）按下面切分：
-- **前段 `d < 2026-01-01`**：不查分钟表，整段直接进回退队列。
-- **后段 `d >= 2026-01-01`**：取与请求的交集。若请求全在后段为空（如纯 2025 年回测）直接整窗回退。
+- **默认窗口铁律（对齐 Spec #354 / ADR 0030 的 `MINUTE60_WINDOW_START='20260101'`）**：`qstock` loader 的 `1H` 默认服务窗口就是 **`20260101` 起**。若请求 `start_date < '2026-01-01'`，默认**截断到 `2026-01-01`** 并在 `attrs['clipped_start_date']` 中如实标注（回测若确实需要 2026 年以前的 `1H`，请用其他历史分钟源；仅当用户显式设 `QSTOCK_MINUTE60_PRE2026_BAOSTOCK=true` 才允许用 BaoStock 官方分钟接口拉长窗回退，防误把 5 年回测变成几万次请求打爆 BaoStock 日预算）。
+- 对窗口内（`d >= 2026-01-01`）的每个非北交所请求，按（票、日）分成**三类**（先看日线有没有交易，再看分钟库齐不齐）：
 
-对后段的每个非北交所交易日 `d`（以 `vibe.trade_calendar.is_open_a = 1` 或 `stock_daily_qfq` 出现的日期为准），按（票、日）分成三类：
-1. **停牌日（豁免，不需要 bar）**：`stock_daily_qfq.tradestatus = 0`。QS 契约允许停牌日 **0 行**（`suspended_exempt`）或 4 根平盘 bar（ADR 0030 双形态）。**停牌日 0 行直接视为完整覆盖（`suspended_skipped`），不回退、不报错、不合成假 bar**；若停牌日有 bar 行则按价格非正或 volume=0 规则保守剔除（不进回测成交序列，避免 0 价异常）。
-2. **DB 完整可用日（`db_days`，直接用 PG）**：必须同时满足下面 4 条（对齐 QS ADR 0036 / `_check_stock_bar_day` 官方判据并加强）：
-   - 该日**恰好 4 根**且第 9–16 位（`HHMMSS`）分别为 `('103000', '113000', '140000', '150000')`（后缀集合精确匹配 `('103000000','113000000','140000000','150000000')`）。
+1. **非交易日 / 停牌 / 未上市豁免（`non_traded_exempt`，绝不触发任何外部请求）**：满足以下任一条件即判「当日该票本就无成交 bar」，DB 0 根就是正确答案：
+   - `d` 不是 A 股交易日（`vibe.trade_calendar.is_open_a != 1`）；
+   - `d` 在该股票上市日之前（`vibe.sec_master.list_date IS NOT NULL AND d < list_date`；K4 表提供，防新股上市前 200 天被误判成「60m 缺失」去全网狂抓）；
+   - **`d` 当天该票在日线表里根本没有行**（`public.stock_daily_qfq` 与 `vibe.daily_raw` 均无行——前面已证实 QS 长停牌股的常见形态是「长停后段直接缺日线行」而非 `tradestatus=0` 行！只看 `tradestatus=0` 会漏掉长停牌）；
+   - 日线行存在且 `stock_daily_qfq.tradestatus = 0`（QS 停牌双形态中的 0 行分钟情形同样豁免；若停牌日 DB 里存了 4 根平盘 bar，也按 `volume=0`/平盘规则过滤掉，不进回测成交序列、不塞给回退源）。
+2. **DB 完整可用日（`db_days`，直接用 PG）**：只有「**当天日线明确有成交（日线行存在且 `volume > 0`）**」才进入这里的完整性与真缺口判定。完整日必须同时满足下面 4 条（对齐 QS ADR 0036 / `_check_stock_bar_day` 官方判据并加强）：
+   - 该日**恰好 4 根**且 `bar_time` 第 9–16 位（`HHMMSS`）后缀集合精确等于 `('103000000','113000000','140000000','150000000')`（即 `10:30/11:30/14:00/15:00` 各一根，无重复无多根）。
    - `open/high/low/close` 全部 `> 0` 且满足 OHLC 大小关系（`low <= least(open,close)`、`high >= greatest(open,close)`），`volume IS NOT NULL AND volume >= 0`。
-   - **该票在请求窗口内没有任何 `adjustment_status IS NOT NULL`（`reanchor_pending` / `factor_unverified`）的行**（QS 官方 `pending_reasons` 一旦非空即整票窗口不就绪；这里同样按票窗口保守处理——若窗口内存在 pending 行，则**该票该窗口的 DB 分钟数据整体转入回退队列**，回退用自建 `vibe.adj_factor` 自算，保证不被未重锚价格污染）。
-   - **量能对拍（可选开关 `QSTOCK_MINUTE60_VOLUME_CHECK`，默认开）**：当日 `sum(bar.volume)` 与 `COALESCE(vibe.daily_raw.volume, public.stock_daily_raw.volume)`（两边单位都是**股**，直接比）满足 `abs(sum_vol - dvol) <= greatest(100.0, dvol * 0.001)`（QS 官方 0.1% + 100 股容差）。**扩展优势**：QS `stock_daily_raw` 只覆盖 `20261207` 起，而我们 K1 的 `vibe.daily_raw` 覆盖 `20260101` 起全窗口——两个来源取 `COALESCE` 后整个 `20260101` 至今都能做量能核验；若某日在两张 raw 表里都没有参考值（比如 K1 尚未回填完），该日**跳过 volume 判据但记 `volume_check_skipped=True`**（仍须满足前 3 条才可用），绝不错误判为缺失。
-   - **实现**：用**一条分组 SQL** 对 `stock_code = ANY(%s) AND trade_date BETWEEN %s AND %s` 做 `GROUP BY stock_code, trade_date` 聚合（4 根、后缀匹配、最小价/最高价合法性、sum(volume)），在 Python 侧和日线状态/参考 volume 合并，一次算清每票的 `db_days`、`fallback_days`、`suspended_days` 集合。**绝不调 QS MCP `query_minute60_qfq`**（单票默认 limit 200 / 上限 1000 行，按 `trade_date DESC LIMIT` 截断，拉一年 240 天×4=960 根已逼近上限，多几天就悄悄截掉年初，回测绝不能走它）。
+   - **该票在请求窗口内没有任何 `adjustment_status IS NOT NULL`（`reanchor_pending` / `factor_unverified`）的行**（QS 官方一旦非空即整票窗口不就绪；若窗口内存在 pending 行，该票该窗口的 DB 分钟行不直接使用，相关日转入受控回退，按自建 `vibe.adj_factor` 自算 qfq 保证不被未重锚价格污染）。
+   - **量能对拍（可选开关 `QSTOCK_MINUTE60_VOLUME_CHECK`，默认开）**：当日 `sum(bar.volume)` 与 `COALESCE(vibe.daily_raw.volume, public.stock_daily_raw.volume)`（两边单位都是**股**）满足 `abs(sum_vol - dvol) <= greatest(100.0, dvol * 0.001)`（QS 官方 0.1% + 100 股容差）。`COALESCE` 让 K1 补表覆盖 `20260101` 起整个窗口（QS `stock_daily_raw` 只覆盖 `20261207` 起）；若两张 raw 表都没有该日参考值则跳过 volume 判据但记 `volume_check_skipped=True`。
+   - **实现**：用**一条分组 SQL** 对 `stock_code = ANY(%s) AND trade_date BETWEEN %s AND %s` 做 `GROUP BY stock_code, trade_date` 聚合（原生 `stock_code`/`trade_date` 谓词走索引），再与日线当日行（一次 `WHERE stock_code = ANY(...) AND trade_date BETWEEN ...` 查出 `volume/tradestatus`）在 Python 侧一次算清每票的 `db_days`、`fallback_days`、`non_traded_exempt_days`。**绝不调 QS MCP `query_minute60_qfq`**（单票默认 limit 200 / 上限 1000 行按 `DESC` 截断，一年约 960 根逼近上限，年初会被悄悄截掉）。
+3. **真缺口日（`fallback_days`）**：日线明确有成交（`volume > 0`）、但 DB 分钟行不满足上面任一质量条件（缺 1–3 根、OHLC 异常、量对拍不符或窗口内 pending 导致 DB 不可信）的日子。**只有这一类才允许进入受控回退**。有了远端补全库（用户已确认远端已补全 `20260101` 至今）+ 上述日线豁免，预期真缺口极少。
 
-**K6.4 缺口回退「用他的逻辑」与最关键的 qfq 尺度对齐**
+**K6.4 缺口回退：彻底移除东财等非官方网页接口，只走官方/授权渠道**
 
-「他的逻辑」有两个候选含义，方案里把**在线读回退**和**离线补库**彻底分开，不混淆：
+**用户第 3 条补充铁律（2026-12-30 16:28）**：不应指望东财等非官方网页接口——之前的研究已证明这类接口 TPS 很低、封 IP 概率极高。核对 QS 仓库既有研究，证据确凿：
+- `q_stock_skills/docs/research/2026-12-25-akshare-index-intraday-source.md:115`：AKShare 源码限流注释记录 2026-10-30 起东方财富 `push2` 系**「翻页约 5 页即被封，首次约 5 分钟恢复，反复触发可能 40 分钟以上」**，且「**没有任何官方 TPS/最小间隔/SLA 数字**」；同页指出新浪/腾讯接口同样只写「注意调用频率」「大量抓取容易封 IP」。
+- `q_stock_skills/docs/research/2026-12-25-akshare-index-minute-source.md:16,19`：东财 `index_zh_hist_min_em` 每次调用还附带 `_index_code_id_map()` 未知页数翻页抓取，易触发上游限流，无官方 SLA。
+- `q_stock_skills/docs/research/2026-10-25-migration-parity-report.md:20,258`：QS 早已把**「东财不可达」作为迁移前提**，记录「封禁状态不稳定（同日一成一败）」。
 
-**（A）在线读取回退（回测 loader 内执行，只读不改库）——推荐默认**
-1. **回退源优先级（基于实测避坑）**：
-   - **首选 `eastmoney` 在线 `1H`（`eastmoney_client.fetch_kline(secid, klt=60, fqt=0, ...)` 拉不复权 raw）**：Vibe 自带 `eastmoney_loader` 已支持 `1H` 且走带浏览器请求头与节流（`eastmoney_client.get_json`，默认 1s/请求）的客户端；用 `fqt=0` 明确拿 **raw** 价（不取 `fqt=1`，因为 Eastmoney 自己的 qfq 锚点日期与 QS 锚点日期不同，直接用它的 `fqt=1` 和 DB 拼接必然在边界跳价！）。注意：Eastmoney 60m 历史深度有限且可能限流/封禁，所以仅对**缺口（票、日）**拉取（把同一票的连续缺口日合并成一个小日期区间一次拉取），拉不到就尝试下一源。
-   - **次选 Vibe BaoStock verified_minute 通道（`src/data_gateway/history_source.py:fetch_chunk`）**：支持 `1H`，但只返回 **`adjustment='raw'`（`adjustflag=3`）**、按月 chunk、严格要求 4 根 bar 网格；带进程内 BaoStock 全局会话锁。**注意**：若与 QS CLI 同机跑，BaoStock 会话也可能与 QS 撞车，仅作后备开关 `QSTOCK_MINUTE60_ALLOW_BAOSTOCK_FALLBACK`（默认 False，开启时需串行限频）。**切勿调 Vibe 的 `baostock_loader`**（`agent/backtest/loaders/baostock_loader.py:294` 明确只支持 `1D`，非 `1D` 直接 raise）。
-   - **Tushare `stk_mins` 仅允许极小批量应急（默认关闭）**：实测 2000 积分档 **`stk_mins` 限频 = 1 次/分钟**（报错 `40203 抱歉，您访问接口(stk_mins)频率超限(1次/分钟)`）！全市场 5,200 票需 **3.6 天**，绝对不能当回退主力；且 `stk_mins` 返回**不复权 raw**价（已实测 2026-06-01 10:30 bar H=1325.12，而当日 raw 日线收 1309.60、qfq 日线收 1257.67），且 **60min 每天返回 5 根（多一根 `09:30` 集合竞价伪 bar：09:30, 10:30, 11:30, 14:00, 15:00）**。若开启（`QSTOCK_MINUTE60_ALLOW_STK_MINS=true`），仅当本次缺口总股票数 ≤ `3` 票时启用（限频 ≥62s/次），且**强制丢弃非标准 4 根时刻之外的 `09:30` 伪 bar**。
-2. **回退 raw → qfq 逐日尺度对齐（防止拼接假跳空的命门）**：
-   DB 分钟行是 qfq，回退拿到的是 raw，直接拼接会在除权日产生 3%–10% 的假跳空。**按同日日线复权比对每个回退日 `d` 单独缩放**：
-   - 取同日 `scale_d = qs_daily_qfq_close(d) / raw_daily_close(d)`：
-     - `qs_daily_qfq_close(d)` = `public.stock_daily_qfq` 同日 `close`（与 `stock_minute60_qfq` 同一锚点体系）；若该票因 `adjustment_status` pending 走了回退，则该票的回退序列改用自建 `vibe.adj_factor` 口径 `scale_d = fore_adj_factor(d) / fore_adj_factor(anchor_d)` 统一重算（锚取请求 `end_date` 对应的最后交易日因子，整段回退序列内部自洽且等价 qfq）。
-     - `raw_daily_close(d)` 优先取 `vibe.daily_raw.close(d)`（K1 全量补表，最准）；缺失时**用本次回退拿到的当日最后一根 `15:00`（`150000`）bar 的 `close` 本身**（raw 序列的收盘价就是当日 raw 收盘，自洽闭环！因此即使 K1 还没回填，只要回退源当日 4 根齐，`raw_daily_close(d) = close(bar 15:00)` 就能立刻算出正确的 `scale_d`！只有参考 raw close 和回退 4 根都拿不到时才判该日回退失败）。
-   - 对回退 bar：`open/high/low/close`（及 `pre_close` 若提供）乘 `scale_d`；**`volume` 不缩放**（因为 DB `stock_minute60_qfq.volume` 本来就是未复权股数！这样拼接后成交量单位也一致），统一成**股**；`amount_yuan` 统一成**元**（QS 万元×10000；Eastmoney kline 解析出来的 amount 单位按其客户端契约换算成元）。
-3. **统一时间标签与网格校验（拼接前的最后一道门）**：
-   - QS 分钟表的 `bar_time` 是 **bar 收盘**（10:30/11:30/14:00/15:00），Vibe 回测分钟 loader 的统一契约是 **`label_intraday_bars` 输出的 tz-aware `Asia/Shanghai`、按 bar OPEN 标记的 DatetimeIndex**（`09:30, 10:30, 13:00, 14:00`，已用 `base.py:531-541` 公式逐项验证：`10:30-1h=09:30`，`11:30-1h=10:30`（prev 10:30 不大于它），`14:00-1h=13:00`（prev 11:30 不大于它），`15:00-1h=14:00`）。
-   - **必改配置文件**：在 `agent/src/data_gateway/calendars.json` 的 `intraday_sources` 加 `"qstock": {"timezone":"Asia/Shanghai","timestamp_basis":"bar_end","evidence":"QS stock_minute60_qfq.bar_time is 17-digit bar close 10:30/11:30/14:00/15:00 Asia/Shanghai"}`。否则 `intraday_source_clock('qstock')` 会直接抛 `ValueError: source 'qstock' declares no intraday clock in calendars.json`（`calendars.py:79-81`）！
-   - 回退源用各自的 `source`（`'eastmoney'` / `'tushare'` 已在 `intraday_sources` 注册为 `bar_end`）先各自过 `label_intraday_bars` 变成 bar_open，再与 DB 已转成 bar_open 的序列合并——**两边在 bar_open 坐标系下拼接，再用 `09:30, 10:30, 13:00, 14:00` 标准 open 网格做一次集合相等校验**，完全一致才写入输出；任一天网格不符宁可丢弃该日并报 missing，绝不塞错位 bar。
-   - 注意 `label_intraday_bars` 的 `end_date` 上界是当天 23:59:59.999...（`base.py:468-469`），传 `YYYY-MM-DD` 不会切掉当天 14:00 open 的最后一根 bar。
-  - **时间分辨率陷阱（实测验证）**：Vibe `pyproject.toml` 锁 `pandas>=2.0.0,<3.0.0`，但 `label_intraday_bars` 内部用 `values = opens.asi8` + `pd.to_datetime(values, utc=True)`（`base.py:540-544`），隐含假设 `asi8` 是纳秒——若调用方传入的索引是 `datetime64[us]`（pandas 2.2+ 字符串解析或 pandas 3.0 默认就会产 `us`），`asi8` 是微秒会被当成纳秒解释成 **1970 年**从而被窗口过滤成 **0 行**（本次实测在 pandas 3.0.2 环境复现：`us` 索引输入返回 `[]`，`.as_unit('ns')` 后正确输出 `09:30, 10:30, 13:00, 14:00` CST）。因此 **qstock loader 在调用 `label_intraday_bars` 前必须显式 `idx = idx.as_unit('ns')`**，并为该场景写单元测试。
+因此 **60m 动态回退自动链中硬编码剔除东财（Eastmoney push2/fqt）、新浪、腾讯网页分钟、AKShare 网页封装接口等一切非官方网页源**，不进入自动回退、也不提供默认开启的环境变量（连手动 opt-in 都不开放，防误开）。这些接口在回测热路径返回半截或被封后静默断流，比显式报缺口危险得多。（注：Vibe 原有的 `auto` 股票日线默认链和 `search_symbol` 等 LLM 工具是 Vibe 既有实现，属「保持现有源」范围不改；本节只约束**我们新接入的 qstock `1H` 回退逻辑不再新增对网页源的依赖**。）
 
-**（B）离线补库（不写进回测热路径，作为独立后台任务）**
-- 如果你说的「他的逻辑」是指 **QS 自己的 BaoStock 60m 回填/日常采集逻辑**（#390 `qstock-scheduler qfq-backfill --frequency 60 --start 20260101 --resume` 或 #496 的 `run_minute60_daily`），那它属于 **QS CLI 单写者职责**（受 ADR 0019 BaoStock 租约、重锚顺序与 `close` 批调度保护）。**Vibe loader 绝不能在自己进程里调 QS 写库函数或绕过租约直写 `stock_minute60_qfq`**。
-- 可以让同步运维侧在后台触发/等待 QS CLI 把这些缺口补齐，补完后下次查询 DB 命中率自然上升。回测热路径里的「动态切换」默认只做 **（A）在线只读回退**，保证可复现、不写库、不抢租约。
+**（A）在线受控回退（回测 loader 内执行，只读外部源、绝不写 QS 表；仅对真缺口日执行）**
+
+回退源只保留**官方/正式授权渠道**（有明确配额/预算机制，不靠网页爬虫对抗）：
+
+1. **首选 BaoStock 官方数据接口 `query_history_k_data_plus(frequency='60', adjustflag='3')`**（拿不复权 raw）
+   - **为什么它不是东财**：BaoStock 是正式授权证券数据服务，官方公开配额是**每日 API 请求协议动作 ≤ 50,000 次**（QS ADR 0019 保守口径把 login/logout/query/page 全部计入预算，45,000 预警、50,000 熔断），超额是配额拒绝而非东财式网页反爬封 IP；`adjustflag='3'` 明确取 raw，与日线判据可对拍。
+   - **必须严格与 QS 的 BaoStock 租约互斥（不能裸调 `baostock.login()` 并发抢会话）**：核实 QS 源码 `src/qstock_core/runtime/baostock_lease.py` 与 ADR 0019：
+     - 租约是**本机文件协作锁**（状态目录 `baostock.lock` `fcntl` 0600 + `baostock-operation.lock` 操作互斥 + `baostock-budget.json` 日动作计数），**不是数据库行锁**；BaoStock 服务端对并发登录/频繁登录有限制（QS 定义了 `baostock_locked` / `baostock_login_limit` / `baostock_blacklisted` 错误）。
+     - **Vibe 安全接入方式（二选一，默认方式 1）**：
+       - **方式 1（推荐）**：Vibe 的 BaoStock 回退以**独立小 helper 子进程**调用同机 QS 虚拟环境的 Python（调用 `qstock_core.runtime.baostock_lock` / QS 内部已受租约保护的 BaoStock 会话封装执行只读 `query_history_k_data_plus`，输出 JSON/Arrow 回传）——直接复用 QS 经过验收的租约 acquire/finally release、代际防误删、token 与预算记账，Vibe 进程零裸 `login()`。租约返回 `baostock_locked`（QS 正在采集）时**立即放弃本轮在线回退**，不阻塞、不重试轰炸。
+       - **方式 2（若部署环境未装 QS 包）**：仅当用户显式开启 BaoStock 回退且无 QS CLI 同时运行时，用 BaoStock 单会话在进程内串行拉取（一个 loader 实例只 `login` 一次、批量查完所有缺口再 `logout`，绝不逐股 login/logout），并把协议动作数计入本地预算文件；**若同机存在 QS `baostock.lock` 则必须非阻塞 `fcntl.flock(LOCK_EX | LOCK_NB)` 共享同一租约文件与预算**，抢不到立即放弃。
+   - **拉取形态与单位（实测核实）**：按票把连续真缺口日合并成尽量少的 `(start_date, end_date)` 段一次查询（60m 单段建议 ≤ 1 个自然年，BaoStock 直接一次返回全部 bar 行无需逐页翻）。BaoStock 返回列 `date, time, code, open, high, low, close, volume, amount, adjustflag`：`time` 是 17 位 bar 收盘原串（与 QS `bar_time` 同源格式），`volume` 单位为**股**，`amount` 原始单位是**元**（注意：QS 数据库 `stock_daily_qfq.amount` 存的是万元，是 QS adapter 在入库前把 BaoStock 原始元金额除以了 10,000；所以**我们在线从 BaoStock 拉到的 `amount` 直接就是元，绝对不能再乘 10,000**！loader 加一条量级断言 `0.5 * volume*close <= amount <= 2.0 * volume*close`（允许平盘差异）防单位错位）。`1H` BaoStock 每日同样 4 根（10:30/11:30/14:00/15:00），无 Tushare 的 `09:30` 伪 bar（若出现非 4 标准收盘时刻一律过滤）。
+   - **切勿调 Vibe 的 `baostock_loader`**（`agent/backtest/loaders/baostock_loader.py:294` 明确只支持 `1D`）。直接实现一个内部轻量只读 BaoStock `60m` raw fetch（或复用 `history_source.py` 中 BaoStock 分钟取数底层，但绕开其只对 `SH/SZ` verified 5m..1H 特定 chunk 整窗严格拒错的耦合，做按票按段取数）。
+2. **Tushare `stk_mins`（官方 API，配额安全不封 IP，但 2000 积分档限频 1 次/分钟，默认关闭）**
+   - 它是官方付费接口，超限返回 `40203 抱歉，您访问接口(stk_mins)频率超限(1次/分钟)` 明确错误码，不会像东财那样封 IP；但 1 次/分钟决定它只适合**极小应急**：仅当本次真缺口股票数 ≤ `3` 且显式 `QSTOCK_MINUTE60_ALLOW_STK_MINS=true` 时启用（限频间隔 ≥62 秒）。
+   - 强制过滤掉 `09:30` 集合竞价伪 bar（实测每天 5 根：`09:30, 10:30, 11:30, 14:00, 15:00`，只保留后 4 个收盘时刻）。`vol` 单位为**股**、`amount` 单位为**元**、`trade_time` 为 `'YYYY-MM-DD HH:MM:SS'` bar 收盘。
+3. **官方源也拿不到时的行为：如实报告，绝不降级到网页源**
+   - 若租约被 QS 占用（`baostock_locked`）、官方源超预算/超时或该缺口日在官方源也没有 bar（如官方源本身亦缺该历史段），**直接保留缺口并在结果 `attrs` 与返回元数据中标明 `missing_1h_days`（按票列出日期列表）**。
+   - Vibe 回测 `runner.py:2552-2556` 对 `if missing: raise NoAvailableSourceError` 是整篮全或无失败：因此 `qstock` loader 支持 `missing_policy`（默认 `'partial'` 与 loader 协议一致返回可用列 + attrs 缺口清单，同时给 `QSTOCK_MINUTE60_STRICT=true` 严格模式在有任何真缺口未补齐时立即抛错）。运维看到缺口后走下面（B）离线补齐即可，**绝不用东财等网页源顶替**。
+
+**回退 raw → qfq 逐日尺度对齐（防止拼接假跳空，无论哪个官方源都必做）**
+- DB 分钟行是 qfq，官方源 `adjustflag=3` 拿回的是 raw，直接拼接会在除权日产生 3%–10% 的假跳空。**按同日日线复权比对每个回退日 `d` 单独缩放**：
+  - `scale_d = qs_daily_qfq_close(d) / raw_daily_close(d)`：
+    - `qs_daily_qfq_close(d)` 取 `public.stock_daily_qfq` 同日 `close`（与 `stock_minute60_qfq` 同锚点）；若该票因窗口内 `adjustment_status` pending 被判 DB 不可用，则该票整段回退改用自建 `vibe.adj_factor` 口径 `scale_d = fore_adj_factor(d) / fore_adj_factor(anchor_d)`（锚取请求末交易日因子，整段内部自洽且等价 qfq）。
+    - `raw_daily_close(d)` 优先取 `vibe.daily_raw.close(d)`，其次 `public.stock_daily_qfq.preclose`（仅当确认该日 `preclose` 为未复权昨收时——QS qfq 表 `preclose` 是复权后的昨收，**不能用 `stock_daily_qfq.preclose` 当 raw close！已核实 QS qfq preclose 也是复权口径**，故 `raw_daily_close(d)` 只能取 `vibe.daily_raw.close(d)` 或回退当天最后一根 `15:00` raw bar 的 `close`——后者天然就是当天 raw 收盘价，零表依赖自洽！若与 `vibe.daily_raw.close(d)` 都有则交叉核对差异 <0.5% 防错配）。
+  - 缩放规则：OHLC 乘 `scale_d`；**`volume` 不缩放**（QS `stock_minute60_qfq.volume` 本来就是未复权股数，两边单位统一为股）；`amount` 统一为**元**（BaoStock 原始就是元，QS 视图 `amount_yuan` 已乘 10,000）。
+
+**统一时间标签与网格校验（拼接前的最后一道门）**
+- QS 分钟表 `bar_time` 是 bar 收盘（10:30/11:30/14:00/15:00），Vibe 回测分钟 loader 契约是 **`label_intraday_bars` 输出的 tz-aware `Asia/Shanghai`、按 bar OPEN 标记的 DatetimeIndex**（`09:30, 10:30, 13:00, 14:00`）。
+- **必改配置文件**：在 `agent/src/data_gateway/calendars.json` 的 `intraday_sources` 加 `"qstock": {"timezone":"Asia/Shanghai","timestamp_basis":"bar_end","evidence":"QS stock_minute60_qfq.bar_time is 17-digit bar close 10:30/11:30/14:00/15:00 Asia/Shanghai"}`。否则 `intraday_source_clock('qstock')` 会直接抛 `ValueError`（`calendars.py:79-81`）。
+- 回退侧更省事：BaoStock 官方源直接复用 Vibe **已注册好的** `source='baostock'`（`calendars.json` 已是 `bar_end` / `Asia/Shanghai`）调 `label_intraday_bars`，Tushare 应急用 `source='tushare'`（已注册 `bar_end`）。DB 侧用 `source='qstock'` 转成 bar_open，**两边统一在 bar_open 坐标系下合并，再用 `09:30, 10:30, 13:00, 14:00` 标准网格做集合相等校验**，网格不齐的一天宁可不进输出并记 `missing_1h_days`。
+- **时间分辨率陷阱（实测验证）**：Vibe `pyproject.toml` 锁 `pandas>=2.0.0,<3.0.0`，但 `label_intraday_bars` 内部用 `values = opens.asi8` + `pd.to_datetime(values, utc=True)`（`base.py:540-544`），隐含假设 `asi8` 是纳秒——若传入 `datetime64[us]` 索引（pandas 2.2+ 字符串解析默认就是 `us`），`asi8` 微秒会被当成纳秒解释成 **1970 年**再被窗口过滤成 **0 行**（本次实测在 pandas 3.0.2 复现）。因此 **qstock loader 在调 `label_intraday_bars` 前必须显式 `idx = idx.as_unit('ns')`** 并写单元测试。
+
+**（B）离线补库（首选把库本身补齐，不建重复补洞表）**
+- 用户明早会把**已补全 `20260101` 至今 60m 的远端库备份**恢复到本地——备份库本身的 DB 覆盖率已经很高。恢复后若抽查发现少量日期缺口或后续每日新增交易日前需要增量，**首选直接用 QS 官方 CLI 对本地副本库做离线增量/补齐**：
+  `qstock-scheduler qfq-backfill --frequency 60 --start 20260101 --resume`（日常增量用 QS 收盘批 #496 上线后的 `close` 批）。这是 QS 单写者正道（自动持有 BaoStock 租约与预算、按 ADR #451 上游 qfq 同构 + 事件重锚落 `public.stock_minute60_qfq`），**直接补进原表、零新增冗余表、回测读时纯 PG 连缩放都不需要**。
+- 注意该补库命令只对**本地可写副本库**执行（把 `PG_DSN` 指向本地副本库），绝不对远端生产库乱写；Vibe 回测 loader 本身保持只读不改库。
 
 **K6.5 切换粒度、未闭合当日防护、provenance 与 interval 映射陷阱**
 
 - **按（票、日）粒度拼接，不按股票一刀切**：一只票一年 240 天里只有 5 天不全，只回退那 5 天，其余 235 天直接用 PG（PG 查询一次批量拉所有票完整日，回退只针对少量缺口日合并小窗拉取）。
 - **当日未完整闭合保护**：只从在线源回退**已经收市的完整交易日**（`d <= 北京时间最近已收盘交易日` 且非今天盘中）；今天 15:00 前或未走完 4 根时，不拼当天半成品在线 bar（QS 要 20:00 上游才齐、20:30 落库，落库前回测默认只跑到前一交易日，避免回测含未来函数或半截 bar）。
-- **provenance 与可观测性**：返回 DataFrame 的 `attrs` 标注 `interval='1H'`, `timestamp_basis='bar_open'`, `timezone='Asia/Shanghai'`, `volume_unit='shares'`, `price_basis='qfq'`、`db_day_count`, `fallback_day_count`（含各回退源计数）、`suspended_exempt_day_count`、`volume_check_skipped_days`。`strict_db`（可配 env `QSTOCK_MINUTE60_STRICT_DB`）开启时若存在非停牌缺口日则显式抛 `QstockMinuteIncompleteError`，不静默回退，方便复现性审计。默认 `allow_fallback=True` 即用户要的动态切换。
+- **provenance 与可观测性**：返回 DataFrame 的 `attrs` 标注 `interval='1H'`, `timestamp_basis='bar_open'`, `timezone='Asia/Shanghai'`, `volume_unit='shares'`, `price_basis='qfq'`、`db_day_count`, `fallback_day_count`（含各回退源计数）、`non_traded_exempt_day_count`、`volume_check_skipped_days`。`strict_db`（env `QSTOCK_MINUTE60_STRICT_DB`，或 `QSTOCK_MINUTE60_STRICT=true`）开启时，若存在官方源也未能补齐的**真缺口日**则显式抛 `QstockMinuteIncompleteError`（非交易日/停牌/未上市豁免日不算缺口）；默认 `missing_policy='partial'` 返回可用 bar 并在 `attrs['missing_1h_days']` 列出未补齐真缺口，绝不静默换东财等网页源顶替。默认 `allow_official_fallback=True` 即用户要的「DB 没有就动态切官方源」逻辑。
 - **`history_router.inventory()` 的 `_INTERVAL_MAP` 陷阱（源码 `history_router.py:42-52` 实测）**：只要模块 `_INTERVAL_MAP` 含 `'1D'`，gateway `inventory()` **会自动把 `'1W'` 和 `'1M'` 也加进该 source 的公开 intervals 列表**！所以不能写 `{'1D':'day','1H':'hour'}` 却让 loader 只收 `1D/1H`（用户或 gateway 传 `1W` 进来会被拒）。推荐做法：`_INTERVAL_MAP = {'1D': 'day', '1H': 'hour', '1W': 'week', '1M': 'month'}`，一并实现 `1W`（直接读 `vibe.weekly_qfq` / `stock_weekly_qfq`）和 `1M`（对 `vibe.daily_qfq` 月内首尾 OHLCV 聚合），这样日线/周线/月线/60m 四档全部自洽；同时在 `agent/tests/test_qstock_loader.py` 契约测试里断言 `inventory()` 公布的 intervals 与 loader 实际接受集合一致。
   - 顺带核实过：gateway `history` 对非 verified_minute 的 `1H` 按 **31 天以内**切 chunk（`history_router.py:156`），每票每 chunk 最多约 23 个交易日 × 4 = **92 根 bar**，低于 `market_data` 默认 `max_rows=250`，因此走 gateway 读取 `1H` 不会触发 250 行等步长抽稀（直连 backtest loader `fetch` 本身本来就不走 `cap_rows`）。
 - **60m 不存 HistoryStore**：与日线同理，全市场 60m 一年约 494 万行，远超 HistoryStore 默认配额/32 job 上限；qstock `1H` 直读 PG + 内存缺口回退即可，不接 HistoryStore 持久化（保留 loader 内存缓存 per `(code, interval, start, end, db_max_updated_at)` 或进程内短 TTL 即可）。
@@ -1203,8 +1228,8 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 ### 12.8 用户已拍板的决策记录与剩余执行确认（2026-12-30 更新）
 
 **已拍板生效（本文 §12–§13 已按此定稿更新）**：
-0. ✅ **60 分钟线（用户第 3 条）**：`20260101` 至今窗口接入 QS `stock_minute60_qfq`（只建视图 `vibe.minute60_qfq` 不复制），实现「DB 完整日优先 + 缺口（票、日）粒度动态回退 + 同日日线复权比缩放对齐 qfq + bar_open 标签统一」，完整设计见 §12.3 K6。待用户确认事项：正式环境 `QSTOCK_PG_DSN` 指向的生产实例（本机 5432 快照当前 60m 表为 0 行、日线停在 20261223）；在线回退源默认用 Eastmoney `fqt=0`（Tushare `stk_mins` 1 次/分钟限频不用于批量回退）。
-  - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。
+0. ✅ **60 分钟线（用户第 3 条）**：`20260101` 至今窗口接入 QS `stock_minute60_qfq`（只建视图 `vibe.minute60_qfq` 不复制），实现「DB 完整日优先 + 缺口（票、日）粒度动态回退 + 同日日线复权比缩放对齐 qfq + bar_open 标签统一」，完整设计见 §12.3 K6。待用户确认事项：正式环境 `QSTOCK_PG_DSN` 指向的生产实例（本机 5432 快照当前 60m 表为 0 行、日线停在 20261223）；在线回退只走官方源（首选 BaoStock 官方 `frequency=60, adjustflag=3` 严格在 QS 租约互斥下执行；Tushare `stk_mins` 1 次/分钟限频仅作默认关闭的 ≤3 票应急），**明确剔除东财/新浪/腾讯等非官方网页接口**（TPS 低、封 IP 率高，依据 QS 研究文档）。
+  - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。（注：在线回退源已按用户随后指示剔除东财等网页源，改用 BaoStock 官方源。）
 1. ✅ **Tushare token 可使用**：授权复用 QS `.env` 中的 `TUSHARE_TOKEN`（2000 积分）做 Vibe 补表采集。工程落地上采用环境变量/本地非入库配置注入（绝不写进代码仓库；可选在本地 Vibe 私有 `.env` 写一份供定时调度进程独立读取，不改 QS `.env`）。
 2. ✅ **库/schema 与统一数据源原则**：放在 `qstock_prod` 库，**单一 schema `vibe`，不按市场分 schema**；目标是**建立自己的统一全市场数据源**——**不重复存 QS 已有的数据、相关数据放在一起**。落地形态即 §12.2 定稿：`vibe.*` 下「QS 已有数据只建视图零拷贝 + 缺口域物理表补全」，对外只暴露 `vibe.*` 一套统一代码/日期/单位接口。
 3. ✅ **北交所低成本并入**：北交所主数据、ST/改名史、raw 日线、复权因子、估值、分红送转全部纳入；北交所 qfq 在 `vibe.daily_qfq` 视图里现算不物化。
