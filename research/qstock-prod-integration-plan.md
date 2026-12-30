@@ -20,7 +20,7 @@
 | 3. 行情（日线 qfq + 60 分钟线） | 可满足（13,152,637 行、5,227 只沪深股，20120104–20261223；乘性前复权；有窗口质量门禁条件） | 直连只读 PG 原生 loader（`qstock_loader.py`），不缓存镜像 | `backtest`、`get_market_data`、HTTP `/data/bars`（可选小缓存走 `history_data`） | 显式 `source='qstock'` 启用；不进 `auto` 链 | **60 分钟线（`1H`）追加决策（用户第 3 条）**：接入 QS `stock_minute60_qfq`（窗口 `20260101` 起）并做「DB 完整日优先 + 缺口按天动态回退 + 同日日线复权比缩放对齐 qfq」，见 §12.3 K6。
 | 4. 公司行为 | **不具备**（`stock_qfq_event` 仅 81 个重锚乘子、无分红金额/送转比/pay_date，且仅覆盖 20261207 后；raw 仅 13 个交易日） | **不接 qstock_prod**，保留 Vibe 现有 Yahoo/config/Tushare 公司行为与复权链 | 不改 `paper/corporate.py`；`backtest` 用 qfq 序列隐式吸收除权跳空且禁止重复计股息 | 保持现状 |
 | 5a. 财务三表（含 PIT） | **严格 PIT 不具备**（`report_date_ms` 中位滞后 365 天、原地 UPSERT 销毁重述前值、2019Q1 起、科目少）；QS 分支上的 PIT 代码逻辑可参考，但它本身吃的是 Tushare Parquet 而非这三张表 | **已拍板只选路 A：回测严格 PIT 唯一主源自建 `vibe.fin_*` 四表（K2，Tushare 源）**，不接 QS fuyao 三表桥 | 新建 `PgFundamentalProvider`（实现 `_query_pit_cut` + `describe_table`，吸收 QS `FinancialStatementIndex` 规则）替换 `engines/base.py:565` 硬编码 provider；保留 `fin_report_disclosure` 小表（`disclosure_date` 31 次请求）供 K2 自身每日增量预筛与 `f_ann_date` 对拍 | 回测严格 PIT 只走 K2；QS fuyao 三表不进回测，仅按 §6.5 作 LLM 非 PIT 展示 |
-| 5b. 估值 | **历史日频个股估值不具备**（`market_snapshot` 仅 4 个交易日截面且无 ps/dv，禁止回补；`sw_board_valuation` 为板块级） | **不接**，保留 `valuation_loader.py` Tushare `daily_basic` + BaoStock 回退 | 不改 `load_valuation_panel` 默认路径；禁止对 4 天截面 ffill | 保持现状 |
+| 5b. 估值 | ① 个股：QS 无历史日频估值（`market_snapshot` 本质是**看盘实时快照**，非日频估值表，禁止回补）；② 申万板块：QS `market_boards` 是申万 L1/L2 指数**行情**（无 PE/PB），`sw_board_valuation` 是申万官网每日分析估值（含 PE/PB/股息率，但当前仅 5 天） | **个股日频估值**自建 `vibe.stock_valuation_daily`（K3，Tushare `daily_basic`）；**宽基指数估值**用 Tushare `index_dailybasic`（doc 327，自建小表 `vibe.index_valuation_daily`，37 个宽基）+ **申万板块估值**只读视图 `vibe.sw_board_valuation` 零复制映射 QS 表（历史由 QS 单日函数回补） | 个股 `load_valuation_panel` 本地优先（K3）；指数/板块估值不进个股 `val:*` 面板，单独查询接口（K7） | 保持现状 |
 | 5c. 申万行业分类（含 PIT） | 可接 as-of 近似（`sw_industry_class` 12,929 行含 L3 生效日期史，无 `out_date`；多版本名称混合） | 可选 `provider='qstock'` 区间映射（next `effective_date` 为隐含右开边界） | `industry_loader`（新增 `provider` 参数，避免与 `src='SW2021'` 混淆）+ `attach_cn_sector` 显式回退 | 默认 `'tushare'`，opt-in |
 
 ### 为什么不选另外两条路线（用数据说话）
@@ -28,7 +28,7 @@
 - **不选方案 B（自建版本化 SQLite 全量镜像，`br_data` 式）**：
   - 成本与体量：初装 DB 外推约 **4.0–4.5 GiB**、规划磁盘 ≥8 GiB、一期+二期估算 **15–18 人日**；源行情表 PG 整表 `pg_total_relation_size` 约 3.02 GiB（1,315 万行）。
   - 独有的两个收益（离线可读、按 `run_id` pin 逐字节复现）当前并不迫切：本机 `qstock_prod` 本身就是一台**采集停滞的本地库**（无 launchd 任务、`collection_log` 停在 2026-12-24 10:53、行情停在 `20261223`），镜像它只会复制停滞快照。
-  - 合规与状态机风险：用 upsert-only 永久累积 `stock_daily_raw`（源刻意冻结在 20261207 起、ADR 0021 规定为内部事实）和 `market_snapshot`（`realtime_section_no_backfill`）突破了 QS 源侧保留策略，需上游许可确认；3 份评审发现双时态分批提交、`sync_stock_state` 未版本化、`14 日 overlap` 漏检 >14 天前 `replace_daily_qfq_rows` 改写等工程缺陷。仅当未来业务明确提出「离线/跨日固定快照审计回测」刚需时另立 research 票评估。
+  - 合规与状态机风险：用 upsert-only 永久累积 `stock_daily_raw`（源刻意冻结在 20261207 起、ADR 0021 规定为内部事实）和 `market_snapshot`（盘中实时快照表，`realtime_section_no_backfill`）突破了 QS 源侧保留策略，需上游许可确认；3 份评审发现双时态分批提交、`sync_stock_state` 未版本化、`14 日 overlap` 漏检 >14 天前 `replace_daily_qfq_rows` 改写等工程缺陷。仅当未来业务明确提出「离线/跨日固定快照审计回测」刚需时另立 research 票评估。
 - **不选方案 C（纯 MCP 工具桥 或 `qstock_core.read_model` 子进程桥）作为主数据面**：
   - 纯 MCP 不可用于批量/回测：QS MCP 现役是 **21 个工具**（非旧 ADR 0022 的 13 个，见 `QS docs/adr/0040-factor-domain-fourth-package-and-boundary.md:15`），`readOnlyHint=True` 数量为 **0**；Vibe stdio `keep_alive=False`（`agent/src/tools/mcp.py:703`）每次调用新起子进程（实测单股 5 年每次 **0.41–0.49s**，500 股串行 ~210s）；`query_daily_qfq` 只收单股且 OHLC 转字符串（600519 5 年 text **601,732 B**）；Vibe 下游 `TOOL_RESULT_LIMIT = 10_000` 字符（`agent/src/config/limits.py:21`）硬截断或转文件 receipt；`query_board_data('sw_industry_class')` 50KB 截断后只剩约 **269** 只股票（覆盖率 ~5%，远低于 0.9 门禁）；未声明 `readonlyTools` 会同 turn 重调触发 `order_retry_blocked`。
   - 子进程 `read_model` 桥比直连 SQL 多一层跨仓私有 Python API 耦合（QS 无 schema 版本表、`qstock_core` 内部函数与 `_disclosure_cutoff` 私有函数随分支漂移）和每批进程 spawn 开销，且并没有消除源数据本身的问题（实测 `query_daily_qfq` 对混合股 20261202–20261223 的 928 行 `raw_identity`、`qfq_anchor_date=NULL` 段会返回 `status='ok'`，对 9 只 pending 股也返回单锚 `'20261201'` 但收益失真最高达 **227.5 bp**）。直连 PG 300 票×5 年单条索引 SQL 实测 **~0.55s + 0.16–0.20s 转换**，配合我们自己的窗口级门禁更快、更可控、依赖更少。
@@ -349,7 +349,7 @@ flowchart TD
 
 > **后续决策更新（2026-12-30，用户拍板后）**：本节「不读 QS `market_snapshot`、严禁把 4 天截面 ffill 成历史」继续有效。但「历史日频个股估值」已被用户归为可在 PG 补表的关键业务域：自建 `vibe.stock_valuation_daily` 并作为 `load_valuation_panel` 的本地优先数据源，详见 **§12.3 K3**。
 
-- **实测事实**：`market_snapshot` 22,331 行，仅 **4 个交易日**（`20261211/20261217/20261218/20261221`，12/11 后跳过 12/14–16），每日约 5,583 行；`pe_ratio` 在 tencent 源下是 **pe_ttm** 口径（`tencent_adapter.py:19,655`），约 **30.9%** 行 `pe_ratio<0`（亏损股负市盈率），`pb_ratio` 出现口径异常跳变（600519 在 20261217→18 价格仅 +0.29% 而 PB 从 6.97 跳到 7.92，+13.6%）；`market_cap/float_cap` 单位万元；无 `ps_ttm`、`dv_ttm`、静态 `pe`。字典规定 `realtime_section_no_backfill` 拒绝历史回补（`dictionary.md:203`）。`sw_board_valuation` 是 **板块级**（L1/L2 共 162 个板块 × 4 天），不是个股估值。
+- **实测事实**：`market_snapshot` 本质是看盘实时信息快照表（22 列含 `latest_price`、`volume_ratio` 量比、`pe_ratio`/`pb_ratio`），当前库内 22,331 行，仅覆盖 **4 个交易日**（`20261211/20261217/20261218/20261221`，12/11 后跳过 12/14–16），每日约 5,583 行；`pe_ratio` 在 tencent 源下是 **pe_ttm** 口径（`tencent_adapter.py:19,655`），约 **30.9%** 行 `pe_ratio<0`（亏损股负市盈率），`pb_ratio` 出现口径异常跳变（600519 在 20261217→18 价格仅 +0.29% 而 PB 从 6.97 跳到 7.92，+13.6%）；`market_cap/float_cap` 单位万元；无 `ps_ttm`、`dv_ttm`、静态 `pe`。字典规定 `realtime_section_no_backfill` 拒绝历史回补（`dictionary.md:203`）。`sw_board_valuation` 是 **板块级**（L1/L2 共 162 个板块 × 4 天），不是个股估值。
 - **Vibe 接口**：`valuation_loader.py:38` `VALUATION_FIELDS=('pe','pe_ttm','pb','ps_ttm','dv_ttm')`，`load_valuation_panel`（`:219-321`）在线调 Tushare `daily_basic` + BaoStock 回退，对齐 index **不 ffill**。
 - **决策**：
   - **不改 `valuation_loader.py` 默认路径**，不接 `val:*` 回测面板；保留 Tushare/BaoStock。
@@ -677,7 +677,9 @@ flowchart TD
 | **全历史未复权日线（raw）** | **物理表** `vibe.daily_raw` | 2010–2021 本地 #413 BaoStock/Tushare raw 分片 + 2022 至今 Tushare `daily` 全市场（含北交所与退市股） | **不与 QS 重复**：QS `stock_daily_raw` 只有 2026-12-07 起 **13 个交易日**的内部冻结窗数据，不是全历史表；Vibe 不读它也不搬它 |
 | **每日复权因子** | **物理表** `vibe.adj_factor` | 本地 #413 `tushare_adj_factor`（含北交所）+ 2022 至今 Tushare `adj_factor` | QS `stock_adjust_factor` 实测 **0 行**（空表），零重复 |
 | **公司行为（分红送转）** | **物理表** `vibe.corp_action_obs` + **回测视图** `vibe.corp_action_ex_day` | Tushare `dividend`（视图只取 `div_proc='实施'`） | QS 无公司行为事实表，零重复 |
-| **日度历史估值**（`pe/pe_ttm/pb/ps_ttm/dv_ttm` 等） | **物理表** `vibe.stock_valuation_daily` | 本地 #413 `daily_basic` + 2022 至今 Tushare `daily_basic` | **不与 QS 重复**：QS 个股估值只有 4 天截面 `market_snapshot`，无历史序列 |
+| **日度历史个股估值**（`pe/pe_ttm/pb/ps_ttm/dv_ttm` 等） | **物理表** `vibe.stock_valuation_daily` | 本地 #413 `daily_basic` + 2022 至今 Tushare `daily_basic` | **不与 QS 重复**：QS `market_snapshot` 是盘中实时快照，非历史日频估值序列 |
+| **宽基/大盘指数日频估值**（`index_dailybasic` 12 列） | **物理表** `vibe.index_valuation_daily` | Tushare `index_dailybasic`（doc 327，37 个宽基，约 20 万行） | 申万官网估值表不含 `pe_ttm`/股本要素，二者互补不重复 |
+| **申万一级/二级行业指数估值与行情** | **视图** `vibe.sw_board_valuation`（估值）；`market_boards` 为 QS 既有申万指数行情表不另建视图（如需映射裸码可后补） | 估值直读 `public.sw_board_valuation`（申万官网每日分析报表）；历史回补由 QS 官方单日函数执行 | **零复制**，绝不把板块估值混进个股估值表，也不把 QS 原表搬库 |
 | **宽基指数成分 PIT**（沪深 300 / 中证 500） | **物理表** `vibe.index_member_pit` | Tushare `index_weight`（或免费 BaoStock） | QS 无宽基成分进出表，零重复 |
 | **严格 PIT 财报与指标**（income/balance/cashflow/fina_indicator） | **物理表** `vibe.fin_income` / `fin_balance` / `fin_cashflow` / `fin_indicator` | Tushare 四接口（元单位、`report_type='1'`、真实 `f_ann_date`） | **与 QS `public.income_statement` 等同主题不同口径，独立存一份的理由与边界**：QS 三表是 fuyao 源、金额万元、`report_type` 是 YTD 口径、披露日 `report_date_ms` 被跨年回填不可信且 `ON CONFLICT` 原地覆盖、无 `fina_indicator`。强行塞进 QS 表或把两套混进一个视图会口径串味。QS 原表**不动也不搬**，Vibe 只在自己的 4 张干净表上做严格 PIT；数据量仅约 60 万行（~150MB），远小于行情表 |
 | **同步运维水位/状态** | **物理表** `vibe.sync_run` / `vibe.sync_state` + **只读视图** `vibe.qs_collection_log` | Vibe 自建同步记录 + QS `public.collection_log` | QS 采集日志只建视图读，零复制 |
@@ -717,7 +719,7 @@ flowchart TD
 
 ---
 
-### 12.3 四个 PG 自建关键域的详细规格
+### 12.3 PG 自建关键域与补充域的详细规格（K1–K7）
 
 #### 统一入库单位约定（避免 QS 万元 vs BaoStock 元 vs Tushare 千元混用）
 
@@ -1167,6 +1169,50 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
   - 顺带核实过：gateway `history` 对非 verified_minute 的 `1H` 按 **31 天以内**切 chunk（`history_router.py:156`），每票每 chunk 最多约 23 个交易日 × 4 = **92 根 bar**，低于 `market_data` 默认 `max_rows=250`，因此走 gateway 读取 `1H` 不会触发 250 行等步长抽稀（直连 backtest loader `fetch` 本身本来就不走 `cap_rows`）。
 - **60m 不存 HistoryStore**：与日线同理，全市场 60m 一年约 494 万行，远超 HistoryStore 默认配额/32 job 上限；qstock `1H` 直读 PG + 内存缺口回退即可，不接 HistoryStore 持久化（保留 loader 内存缓存 per `(code, interval, start, end, db_max_updated_at)` 或进程内短 TTL 即可）。
 
+#### K7. 板块与宽基指数日频估值（5b 专项定稿：Tushare `index_dailybasic` + QS 申万估值整合）
+
+**用户指正（2026-12-30）**：旧文把 QS 三张表说混了，经实测逐一核实修正如下：
+
+| QS 表 | 真实定位（已核实列与数据） | 旧文错误 / 纠正点 |
+|---|---|---|
+| `public.market_snapshot` | **看盘实时信息快照表**（22 列：`latest_price, volume_ratio` 量比, `pe_ratio, pb_ratio, market_cap, float_cap` 等，22,331 行） | 之前说「4 个交易日截面」只是描述了当前行数现象，本质它不是日频估值事实表，而是实时看盘快照，**绝不拿来做历史估值序列或 ffill** |
+| `public.market_boards` | **申万一级/二级指数历史行情**（571,525 行，`19991230`–`20261223`，155 个 `board_code`，`source='swsresearch'`，字段为 `latest_price, open/high/low, pre_close, volume, amount, stock_count, leading_stock`） | 它是申万官网来的**板块指数行情**，**没有 PE/PB 估值列**；和估值表不是一回事 |
+| `public.sw_board_valuation` | **申万官网「每日分析报表」估值**（字段 `close_index, turnover_rate, pe_ratio, pb_ratio, float_cap, dividend_yield`，`level` 区分一级/二级，`float_cap` 由上游亿元×10000 存为**万元**） | 当前库里只有 **5 天**（`20261217`–`20261223`，648 行）只是**日常只跑了最近几天**，**不是上游只能给 5 天**——QS 已有官方按日抓取函数，能补历史！ |
+
+**Tushare doc_id=327（`index_dailybasic`）+ 申万专用接口实测（2000 积分 token，直连 API 验证）**：
+
+1. **`index_dailybasic` 字段确实比申万官网丰富很多（用户判断正确）**：固定返回 12 列：
+   `ts_code, trade_date, total_mv, float_mv, total_share, float_share, free_share, turnover_rate, turnover_rate_f, pe, pe_ttm, pb`。
+   - 比申万估值表多了 **`pe_ttm`（滚动市盈率）**、`pe`（静态）与 `pb` 分开、**总/流通/自由流通股本与市值**、**自由流通换手率 `turnover_rate_f`**。
+   - 比申万估值表**少一列 `dividend_yield`（股息率）**（`index_dailybasic` 无 `dv_ttm`）。
+2. **权限有、但范围只有 37 个大盘/宽基指数，不含申万行业指数（关键边界！）**：
+   - 2000 积分调用 `index_dailybasic` 返回 `code=0`。
+   - 实测 `trade_date='20250630'` 全量拉取只返回 **37 行**，代码全集为：`000001.SH, 000005.SH, 000006.SH, 000016.SH, 000300.SH, 000510.SH, 000688.SH, 000852.SH, 000905.SH, 000918.CSI, 000919.CSI, 000922.CSI, 000941.CSI, 000985.CSI, 000986.SH, 000987.SH, 000988.CSI, 000989.SH, 000990.CSI, 000991.SH, 000993.SH, 000994.CSI, 000995.CSI, 399001.SZ, 399005.SZ, 399006.SZ, 399016.SZ, 399300.SZ, 399303.SZ, 399673.SZ, 399967.SZ, 399975.SZ, 399986.SZ, 399998.SZ, 932000.CSI, H30184.CSI, H30269.CSI`（含 4 个 `.CSI` 尾缀的指数代码）。
+   - **实测申万代码查不到**：`ts_code='801010.SI'`、`'801011.SI'` 调用 `index_dailybasic` 均返回 **`code=0, rows=0`**。所以 `index_dailybasic` **只能管宽基，管不了申万 801 行业**。
+   - Tushare 申万行业专用接口 **`sw_daily`**（本来含申万 pe/pb 和行情）：用当前 **2000 积分 token 实测报 `40203 抱歉，您没有接口(sw_daily)访问权限`**（需更高积分档/单独权限，当前不可用）。
+3. **`index_dailybasic` 分页与历史深度实测**：
+   - **单次硬上限 3,000 行**：传 `limit=5000` 也只返回 3,000 行；`limit=3000, offset=3000` 分页生效（第 2 页返回剩余 2,281 行）。
+   - `000300.SH` 全历史从 **`20050408`** 起共 **5,281 行**，**每只指数 2 次请求就能拉全历史**；37 只全部拉一遍只需 **~74 次请求（按 0.4s 间隔约 30 秒）**。每日增量按 `trade_date` 拉一次仅 **1 次请求 37 行**。
+4. **重大单位陷阱（按返回数值量级实测核实，务必防呆）**：
+   - `index_dailybasic` 的 **`total_mv` / `float_mv` 单位是「元」**：`000001.SH` 在 `20250630` 的 `total_mv = 66,481,760,457,704`（即 **66.48 万亿元**），`total_share = 5,840,907,349,895`（即 **5.84 万亿股**）。
+   - 也就是说它的**市值单位是「元」、股本单位是「股」**，而个股 `daily_basic` 是「万元 / 万股」——两者**相差整整 10,000 倍**！DDL 里保留原名时必须写死列注释，并额外提供 `/10000.0` 的 `*_wanyuan` 生成列对齐口径。
+   - 同理 `pe` 与 `pe_ttm` 是**倍数**、`turnover_rate` 与 `turnover_rate_f` 是 **%（百分数数值，如 0.95 表示 0.95%）**。
+
+**5b 定稿架构（宽基与申万分治、互补且不重复存储）**：
+
+- **A. 宽基 / 大盘指数日频估值（37 个） → 建物理表 `vibe.index_valuation_daily`**（采用用户推荐的 Tushare `index_dailybasic`）：
+  - 数据量极小（37 只 × 约 5,300 个交易日 ≈ **20 万行**），一次拉全历史约 30 秒。
+  - 列结构保留 Tushare 原字段名，**附 `total_mv_wanyuan`、`float_mv_wanyuan` 生成列**方便跨表比对；列注释明确标注原列单位为「元 / 股」。
+  - **消费方式**：供大盘择时、市场温度、估值分位策略或 LLM 查询工具直接 SQL/薄函数读取（例如计算 `000300.SH` 的 `pe_ttm` 近 10 年分位数）；Vibe 现有 `load_valuation_panel`（`val:pe_ttm` 等）是**个股截面**加载器，不往里面塞指数代码，两者互不污染。
+- **B. 申万一级/二级行业指数日频估值（801xxx） → 只读视图 `vibe.sw_board_valuation`（零复制映射 `public.sw_board_valuation`）**：
+  - **为什么不另建申万估值物理表**：QS 这张表本来就是从申万官网每日分析报表落库的权威数据（还有 `dividend_yield` 股息率，Tushare 327 反而没有），同一份数据没必要在 `vibe` 里再存一份。
+  - **视图契约**：同时输出原生 `trade_date`（`'YYYYMMDD'` 文本）+ `trade_date_iso`（`DATE`）、原生 `board_code`（`'801010'` 6 位裸码，**查询过滤必须用它才能下推命中底层索引**）+ `ts_code`（`board_code || '.SI'`）、`level`（1/2）、`board_name`、`close_index`、`pe_ratio`、`pb_ratio`、`dividend_yield`、`turnover_rate`、`float_cap`（万元）。
+  - **历史从当前 5 天补全的方案（由 QS 侧执行，遵守 ADR 0022 写者纪律）**：
+    - QS 已有现成的官方单日抓取函数 `fetch_sw_board_valuation_day(trade_date)`（`src/qstock_cli/tools_morning.py:314`，CLI 入口 `qstock-scheduler ... --valuation`）。QS 代码注释明确指出：**为什么必须按单日查**——跨日窗口会撞适配器 `_MAX_PAGES=20 × _PAGE_SIZE=50 = 1000` 行的防呆截断（22 天窗口实测只回 1,000 行导致二级缺失），而**逐日查询每天稳定拿全 31 一级 + 131 二级（约 162 个板块）**；且申万报表 **T+1 发布**，非交易日/未发布日上游返回空，只落 `collection_log`（`empty`/`no_data_for_date`）不伪造数据。
+    - 因此只需在 **QS 侧**跑一个离线回补循环：从目标起点（建议 `20100101` 或 `20150101` 起）按 A 股交易日（直接用我们已建好的 `vibe.trade_calendar` 筛 `is_open_a=1`）逐日调用 QS 官方单日回补，已存在的 `trade_date` 跳过（幂等），上游请求**礼貌间隔 ≥1.0s/次**。
+      - 补近 10 年（~2,430 个交易日）约需 **2,430 次请求 × 1s ≈ 40–60 分钟**（含请求耗时）；补 `2015` 至今约 2,900 天约 **1–1.5 小时**。跑完后 Vibe 只读视图 `vibe.sw_board_valuation` **自动就有全量历史，零数据搬迁**。
+    - **权限与边界**：`public.sw_board_valuation` 是 QS 的表，**必须由 QS CLI / QS 环境脚本写入**（不让 Vibe 同步进程直接写 `public.*`）；Vibe 侧只通过 `vibe_qstock_ro` 读视图。若未来用户给 Tushare 账号升级积分开通了 `sw_daily`，再作为可选补充源评估，当前方案**不依赖任何额外积分升级**。
+
 ### 12.4 「一般/其他领域」保持现有源的具体边界（防范围蔓延）
 
 1. **申万行业分类（L1/L2/L3 PIT）**：默认保持 `industry_loader.py` 的 Tushare `index_member_all` 链不动。若用户机器不配 Tushare token、又确实需要行业中性化，再启用原方案 §6.7 的 opt-in `provider='qstock'` 读 QS `sw_industry_class`（L3 `board_code` 按 `effective_date` 取最新，明确其 SW2014/2021 混杂历史版本风险，见 W9）。**不新建 `vibe.sw_industry` 表**。
@@ -1274,6 +1320,7 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 **已拍板生效（本文 §12–§13 已按此定稿更新）**：
 0. ✅ **60 分钟线（用户第 3 条）**：`20260101` 至今窗口接入 QS `stock_minute60_qfq`（只建视图 `vibe.minute60_qfq` 不复制），实现「DB 完整日优先 + 缺口（票、日）粒度动态回退 + 同日日线复权比缩放对齐 qfq + bar_open 标签统一」，完整设计见 §12.3 K6。待用户确认事项：正式环境 `QSTOCK_PG_DSN` 指向的生产实例（本机 5432 快照当前 60m 表为 0 行、日线停在 20261223）；在线回退只走官方源（首选 BaoStock 官方 `frequency=60, adjustflag=3` 严格在 QS 租约互斥下执行；Tushare `stk_mins` 1 次/分钟限频仅作默认关闭的 ≤3 票应急），**明确剔除东财/新浪/腾讯等非官方网页接口**（TPS 低、封 IP 率高，依据 QS 研究文档）。
   - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。（注：在线回退源已按用户随后指示剔除东财等网页源，改用 BaoStock 官方源。）
+- **第 5b 问拍板与勘误记录（2026-12-30）**：用户指出 `market_snapshot` 本质是看盘实时快照、`market_boards` 是申万官网申万一级/二级指数行情，并提出板块估值用 Tushare `index_dailybasic`（doc 327）。经 API 实测核实：`index_dailybasic` 字段更丰富（含 `pe_ttm`/股本/两种换手率，比申万多 `pe_ttm`、少 `dividend_yield`），但**只含 37 个宽基指数、不含申万 801 系**（`801010.SI` 实测返回 0 行），且市值单位为**元**、股本单位为**股**（与 `daily_basic` 万元/万股差 10,000 倍），单次上限 **3,000 行**；Tushare `sw_daily` 在 2000 积分下无权限（40203）。定稿：宽基建物理表 `vibe.index_valuation_daily`（`index_dailybasic`），申万 L1/L2 估值只读视图 `vibe.sw_board_valuation` 零复制映射 `public.sw_board_valuation`，历史缺口由 **QS 侧**用已有 `fetch_sw_board_valuation_day` 单日函数逐交易日礼貌回补（不写 `public` 表从 Vibe 侧写）。
 - **第 5a 问拍板记录（2026-12-30）**：财务三表主源确认自建 K2 四表（Tushare 2000 积分，真实 `f_ann_date` + 多版本 `content_hash` 保留），吸收 QS `FinancialStatementIndex` 的 `report_type='1'`、`f_ann_date` 门控与 TTM 公式；QS PG 里已下载的 fuyao 三表**不进回测**；用户随后明确拍板**「选 A」**，放弃过渡桥方案，不建 `qs_fin_*_quasi` 视图；`vibe.fin_report_disclosure` 小表仅作为 K2 自身的每日增量预筛与披露日对拍表保留。巨潮 `getPrbookInfo` 实测已失效（500），不作为依赖。
 1. ✅ **Tushare token 可使用**：授权复用 QS `.env` 中的 `TUSHARE_TOKEN`（2000 积分）做 Vibe 补表采集。工程落地上采用环境变量/本地非入库配置注入（绝不写进代码仓库；可选在本地 Vibe 私有 `.env` 写一份供定时调度进程独立读取，不改 QS `.env`）。
 2. ✅ **库/schema 与统一数据源原则**：放在 `qstock_prod` 库，**单一 schema `vibe`，不按市场分 schema**；目标是**建立自己的统一全市场数据源**——**不重复存 QS 已有的数据、相关数据放在一起**。落地形态即 §12.2 定稿：`vibe.*` 下「QS 已有数据只建视图零拷贝 + 缺口域物理表补全」，对外只暴露 `vibe.*` 一套统一代码/日期/单位接口。
@@ -1341,7 +1388,8 @@ ALTER DEFAULT PRIVILEGES FOR ROLE vibe_owner IN SCHEMA vibe
 GRANT SELECT ON public.stock_daily_qfq, public.stock_weekly_qfq, public.stock_list,
                public.index_daily, public.collection_log,
                public.income_statement, public.balance_sheet, public.cash_flow_statement,
-               public.sw_industry_class, public.sw_industry_meta
+               public.sw_industry_class, public.sw_industry_meta,
+               public.sw_board_valuation
   TO vibe_owner, vibe_qstock_ro;
 -- 同步侧对账也需要只读 public（同样只读，绝无写权限）
 GRANT SELECT ON public.stock_daily_qfq, public.index_daily TO vibe_ingest;
@@ -1810,6 +1858,50 @@ GRANT SELECT ON ALL TABLES IN SCHEMA vibe TO vibe_ingest;
 -- 只读角色统一只读全部 vibe 业务表/视图（schema_migrations/sync_run 亦只读可读水位）
 GRANT SELECT ON ALL TABLES IN SCHEMA vibe TO vibe_qstock_ro;
 
+-- ================= K7 / 5b 宽基指数日频估值（Tushare index_dailybasic，doc_id=327） =================
+-- 注意单位：total_mv/float_mv 为「元」、total_share/float_share/free_share 为「股」（与个股 daily_basic 万元/万股差 10000 倍）
+CREATE TABLE IF NOT EXISTS vibe.index_valuation_daily (
+    ts_code          VARCHAR(16) NOT NULL,        -- 如 '000300.SH'；亦含 4 个 '.CSI' 尾缀代码，勿限定后缀
+    trade_date       DATE NOT NULL,
+    pe               DOUBLE PRECISION,            -- 静态市盈率（倍）
+    pe_ttm           DOUBLE PRECISION,            -- 滚动市盈率（倍）
+    pb               DOUBLE PRECISION,            -- 市净率（倍）
+    total_mv         DOUBLE PRECISION,            -- 总市值【元】
+    float_mv         DOUBLE PRECISION,            -- 流通市值【元】
+    total_mv_wanyuan DOUBLE PRECISION GENERATED ALWAYS AS (total_mv / 10000.0) STORED,   -- 总市值【万元】对齐 daily_basic
+    float_mv_wanyuan DOUBLE PRECISION GENERATED ALWAYS AS (float_mv / 10000.0) STORED,   -- 流通市值【万元】对齐 daily_basic
+    total_share      DOUBLE PRECISION,            -- 总股本【股】
+    float_share      DOUBLE PRECISION,            -- 流通股本【股】
+    free_share       DOUBLE PRECISION,            -- 自由流通股本【股】
+    turnover_rate    DOUBLE PRECISION,            -- 换手率【%】
+    turnover_rate_f  DOUBLE PRECISION,            -- 自由流通换手率【%】
+    source           VARCHAR(16) NOT NULL DEFAULT 'tushare',
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (trade_date, ts_code)
+);
+CREATE INDEX IF NOT EXISTS idx_index_val_code_date ON vibe.index_valuation_daily (ts_code, trade_date);
+COMMENT ON TABLE vibe.index_valuation_daily IS '宽基/大盘指数日频估值(37个)：Tushare index_dailybasic；原市值列单位元、股本列单位股，*_wanyuan列为万元生成列';
+GRANT SELECT, INSERT, UPDATE ON vibe.index_valuation_daily TO vibe_ingest;
+
+-- ================= K7 / 5b 申万板块估值只读视图（零复制直读 QS sw_board_valuation） =================
+CREATE OR REPLACE VIEW vibe.sw_board_valuation AS
+SELECT s.trade_date,
+       make_date(substring(s.trade_date from 1 for 4)::int, substring(s.trade_date from 5 for 2)::int, substring(s.trade_date from 7 for 2)::int) AS trade_date_iso,
+       s.board_code,
+       (s.board_code || '.SI') AS ts_code,
+       s.board_name,
+       s.level,
+       s.close_index,
+       s.turnover_rate,
+       s.pe_ratio,
+       s.pb_ratio,
+       s.dividend_yield,
+       s.float_cap,          -- 单位：万元（QS 落库时已从亿元×10000）
+       s.created_at
+FROM public.sw_board_valuation s;
+COMMENT ON VIEW vibe.sw_board_valuation IS '申万L1/L2指数估值只读视图：直读public.sw_board_valuation零复制；含股息率dividend_yield；用board_code查询走索引';
+GRANT SELECT ON vibe.sw_board_valuation TO vibe_qstock_ro;
+
 COMMIT;
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON vibe.fin_report_disclosure TO vibe_ingest;
@@ -1869,3 +1961,10 @@ GRANT SELECT ON vibe.fin_report_disclosure TO vibe_qstock_ro;
 ### §13 DDL 演练补充记录（选 A 定稿后，临时库）
 
 - 删除 `vibe.qs_fin_income_quasi` 过渡桥视图后重新跑 `b0` + `b1`（两遍幂等）：迁移通过，`fin_report_disclosure` 表正常创建并保留（供 K2 自身预筛/对拍），`to_regclass('vibe.qs_fin_income_quasi') IS NULL` 确认过渡视图不再创建；临时库与临时角色清理后 0 残留。
+
+#### 5b 估值 K7 DDL 临时库演练记录（2026-12-30，非 `qstock_prod`）
+
+- 新增 `public.sw_board_valuation` 与真实列结构的 STUB 表并灌入 QS 真实样本行（`801010` 农林牧渔 `pe_ratio=86.57, pb_ratio=2.42, dividend_yield=1.1`），更新后的 `b0` + `b1`（两遍幂等）全部通过。
+- 核对 `public.sw_board_valuation` 现有索引（只读查 `pg_indexes`）：已有 `(trade_date, board_code)` 唯一索引、`(trade_date)` 索引和 **`(board_code)` 单列索引 `idx_sw_board_valuation_code`** → 视图用裸码 `WHERE board_code='801010'` 过滤有现成索引可用，无需 QS 加索引。
+- `vibe.index_valuation_daily` 插入实测 Tushare `000001.SH` 2025-06-30 行（`total_mv=66,481,760,457,704` 元），生成列 `total_mv_wanyuan` 正确算出 `6,648,176,045.7704` 万元；`WHERE ts_code=... AND trade_date >= ...` 关闭 Seq Scan 下走索引；`vibe_ingest` 可 INSERT/UPDATE，`vibe_qstock_ro` 写入被 ACL 拒绝。
+- 撤掉只读角色对 `public.sw_board_valuation` 底表的直接 SELECT 权限后，通过 `vibe.sw_board_valuation` 视图仍正常读出（`ts_code='801010.SI'`、`trade_date_iso` 正确）；临时数据库与角色清理后残留为 0。
