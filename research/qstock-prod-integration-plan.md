@@ -19,7 +19,7 @@
 | 2. 交易日历 | 历史已发生交易日可推导（`index_daily` 000001，8,781 行 0 周末行），无未来日历表（`ipo_calendar` 0 行） | **Vibe 运行时**仍用本地 `exchange_calendars` XSHG 保 `calendar_version` 稳定；**PG 侧已按用户拍板自建物理表 `vibe.trade_calendar`（A/HK/US 三列、每年 365/366 行、含 2027 未来日历）**供 SQL 查询与跨市场对齐（详见 §12.3 K5，覆盖早期不建物理表的建议） | `calendars.json` 加 `a_share: XSHG`（注意本机 `exchange_calendars` 4.13.2 节假日只到 2026 年，见 K5 陷阱说明）+ `vibe.trade_calendar` | 启用 |
 | 3. 行情（日线 qfq + 60 分钟线） | 可满足（13,152,637 行、5,227 只沪深股，20120104–20261223；乘性前复权；有窗口质量门禁条件） | 直连只读 PG 原生 loader（`qstock_loader.py`），不缓存镜像 | `backtest`、`get_market_data`、HTTP `/data/bars`（可选小缓存走 `history_data`） | 显式 `source='qstock'` 启用；不进 `auto` 链 | **60 分钟线（`1H`）追加决策（用户第 3 条）**：接入 QS `stock_minute60_qfq`（窗口 `20260101` 起）并做「DB 完整日优先 + 缺口按天动态回退 + 同日日线复权比缩放对齐 qfq」，见 §12.3 K6。
 | 4. 公司行为 | **不具备**（`stock_qfq_event` 仅 81 个重锚乘子、无分红金额/送转比/pay_date，且仅覆盖 20261207 后；raw 仅 13 个交易日） | **不接 qstock_prod**，保留 Vibe 现有 Yahoo/config/Tushare 公司行为与复权链 | 不改 `paper/corporate.py`；`backtest` 用 qfq 序列隐式吸收除权跳空且禁止重复计股息 | 保持现状 |
-| 5a. 财务三表（含 PIT） | **严格 PIT 不具备**（`report_date_ms` 中位滞后 365 天、原地 UPSERT 销毁重述前值、2019Q1 起、科目少）；QS 分支上的 PIT 代码逻辑可参考，但它本身吃的是 Tushare Parquet 而非这三张表 | **回测严格 PIT 主源自建 `vibe.fin_*` 四表（K2，Tushare 源）**；可选先用过渡视图 `vibe.qs_fin_income_quasi`（接真实披露日映射）在 K2 回填期过渡 | 新建 `PgFundamentalProvider`（实现 `_query_pit_cut` + `describe_table`，吸收 QS `FinancialStatementIndex` 规则）替换 `engines/base.py:565` 硬编码 provider；另建 `fin_report_disclosure` 小表（`disclosure_date` 31 次请求） | 回测严格 PIT 走 K2；QS fuyao 三表只作过渡桥/LLM 非 PIT 展示并显式标注 |
+| 5a. 财务三表（含 PIT） | **严格 PIT 不具备**（`report_date_ms` 中位滞后 365 天、原地 UPSERT 销毁重述前值、2019Q1 起、科目少）；QS 分支上的 PIT 代码逻辑可参考，但它本身吃的是 Tushare Parquet 而非这三张表 | **已拍板只选路 A：回测严格 PIT 唯一主源自建 `vibe.fin_*` 四表（K2，Tushare 源）**，不接 QS fuyao 三表桥 | 新建 `PgFundamentalProvider`（实现 `_query_pit_cut` + `describe_table`，吸收 QS `FinancialStatementIndex` 规则）替换 `engines/base.py:565` 硬编码 provider；保留 `fin_report_disclosure` 小表（`disclosure_date` 31 次请求）供 K2 自身每日增量预筛与 `f_ann_date` 对拍 | 回测严格 PIT 只走 K2；QS fuyao 三表不进回测，仅按 §6.5 作 LLM 非 PIT 展示 |
 | 5b. 估值 | **历史日频个股估值不具备**（`market_snapshot` 仅 4 个交易日截面且无 ps/dv，禁止回补；`sw_board_valuation` 为板块级） | **不接**，保留 `valuation_loader.py` Tushare `daily_basic` + BaoStock 回退 | 不改 `load_valuation_panel` 默认路径；禁止对 4 天截面 ffill | 保持现状 |
 | 5c. 申万行业分类（含 PIT） | 可接 as-of 近似（`sw_industry_class` 12,929 行含 L3 生效日期史，无 `out_date`；多版本名称混合） | 可选 `provider='qstock'` 区间映射（next `effective_date` 为隐含右开边界） | `industry_loader`（新增 `provider` 参数，避免与 `src='SW2021'` 混淆）+ `attach_cn_sector` 显式回退 | 默认 `'tushare'`，opt-in |
 
@@ -818,7 +818,7 @@ flowchart TD
 
 **【2026-12-30 第 5a 问专项裁定】`spec/459-factor-system` 已下载的三表能不能用？**
 
-**一句话结论：分支里那套 PIT 计算代码（`qstock_factor.risk.financials`）的思路能用且值得吸收；PG 里已经下载落库的那三张 fuyao 表（`public.income_statement` / `balance_sheet` / `cash_flow_statement`）不能直接拿去做严格 PIT 回测，但可以在补一张真实披露日映射表后作为「过渡桥 / 非严格因子源」，正式回测主源仍用 Tushare 建 K2 四表。** 这个结论和你在 QS 自己的 Issue **#401**（CNE5 数据源终裁，已关闭）里的拍板完全一致。
+**一句话结论（用户已于 2026-12-30 拍板「选 A」定稿）：正式回测/因子截面只走自建 K2 四表（Tushare 源）这一条路，不建 QS fuyao 三表的过渡桥，QS PG 里那三张 fuyao 表不进回测（仅保留 §6.5 的 LLM 非 PIT 展示）。** 分支里 `qstock_factor.risk.financials` 的 PIT 规则吸收进 K2 provider；`fin_report_disclosure` 小表保留给 K2 自身的每日增量预筛与披露日对拍使用。这个结论和你在 QS 自己的 Issue **#401**（CNE5 数据源终裁，已关闭）里的拍板一致。
 
 - **1. 先分清两套「三表」——QS 分支上代码读的根本不是 PG 这三张表**
   - **PG 表**：由 `qstock-scheduler financials-store`（issue #331）写入 `public.income_statement`（202,089 行）、`balance_sheet`（197,425 行）、`cash_flow_statement`（201,659 行），来源同花顺 fuyao 在线接口。本地实际由脚本 `files/backfill-359-20261222/financials_backfill.py` 在 **2026-12-22 当天一次性全量回补**（参数 `--start 20190101 --end 20261221 --period both`，280 批 / 3,354 次请求 / 322.3 分钟 / `failed_batches=0`）。
@@ -854,13 +854,11 @@ flowchart TD
   3. **TTM 计算（YTD 累计差分法）**：流量科目 `TTM(y, q) = Cum(y, q) + FY(y-1) - Cum(y-1, q)`（Q4/1231 时 TTM 即 FY 全年本身）；缺上年同期累计或缺上年全年时返回 `NaN` 不瞎凑——比 QS 法定截止日方案干净得多，但必须 2018 年起有数据（所以 K2 回填从 **2012 年甚至更早**开始，不能用只到 2019 的 fuyao 表凑）。Vibe 现有 `enrich_price_frames_with_fundamentals` 本身按 `merge_asof(_pit_date, end_date)` 对齐披露截面，若在因子层做 TTM 由统一工具函数复用上述公式。
   4. **诚实标注版本观测边界**：沿用 QS 已定的两个 provenance 标签——`version_observation_mode='single_f_ann_date_observed_only'` 与 `restatement_bias='possible_unobserved_in_place_revision'`。因为 Tushare 同一 `end_date` 在 `f_ann_date` 不变时也会被原地修订（前面实测茅台 121 行 `income` 中 `end_dates_with_multi_f_ann=0` 但 `end_date` 去重仅 104 个、存在同 `f_ann_date` 重复行），2000 积分档无法保证拿到全部历史中间版本；我们入库时用 `content_hash` 对整行业务字段去重保留多版本、并在 `attrs`/run card 透传上述标签，绝不假装零重述偏差。
 
-- **5. 落地两层方案：路 A（严格 PIT 主源，推荐）+ 路 B（过渡桥，可选立即用）**
-  - **路 A（主方案不变，正式回测/因子截面只认这套）**：自建 `vibe.fin_income / fin_balance / fin_cashflow / fin_indicator` 四表（完整 DDL 见 §13，字段对齐 Vibe `_SCHEMAS` 键名 **`balancesheet`/`cashflow`/`fina_indicator`/`income`**，映射 `fin_balance`↔`balancesheet` 等）：
-    - 新建 `PgFundamentalProvider`（`agent/backtest/loaders/pg_fundamentals.py`）：实现与 `TushareFundamentalProvider` 完全相同的 `describe_table(table) -> TableSchema`（复用 `_SCHEMAS`）与 `_query_pit_cut(table, codes, *, as_of, periods=None, fields=None)`（按 `ts_code IN (...)` + `pit_column <= as_of` + `end_date` 过滤走本地 PG 索引，返回未去重多版本 DataFrame，排序用 `obs_id` 保证同日决胜稳定），这样 Vibe 现成的 `enrich_price_frames_with_fundamentals` **一行不用改**即可从 PG 读取本地 PIT 数据。在 `agent/backtest/engines/base.py:565` 处根据 config 键（如 `fundamental_provider: 'pg'`，需加进 `runner.py:1793` 已知 config 键白名单；无配置时回退原 Tushare 在线 provider）选择注入。
-    - 数据抓取成本按前面实测（`ts_code` 显式 `limit=500` 分页 + `offset += len(page_rows)` 空页终止）：约 **3–3.8 万次请求 @ 0.4s ≈ 3.5–4.2 小时**一次性后台跑完（`sync_state` 断点续传），每日增量用 `disclosure_date` 预筛近 10 天实际披露股票只需几百到 2,000 次请求。W8d 顺带修复 Vibe 在线 `tushare_fundamentals.py` `_query_pit_cut` 内 `ts_code=code, period=None` 未传 `limit` 导致 100 行默认截断的 bug。
-  - **路 B（可选过渡桥，把 QS 已下载的 60 万行先利用起来，不搬原表）**：在 `vibe` schema 建一张极小的物理表 `vibe.fin_report_disclosure`（PK `(ts_code, report_period)`，存 `disclosure_date` 拉来的 `actual_date`，全部 31 期仅 **~15.4 万行**、一次同步约 15 秒），再建只读视图 `vibe.qs_fin_income_quasi`（DDL 见 §13，列名后缀 `_wanyuan` 显式标明万元防单位误用）：
-    - 视图直读 `public.income_statement`（`report_type='quarterly'` + 标准季末过滤），INNER JOIN `fin_report_disclosure` **只用真实的 `actual_date` 当 `ann_date`/`f_ann_date`**（未匹配上的 pre-IPO 或异常期**直接不出视图**，绝不回退到失真的 `report_date_ms`）；同时输出原生 `thscode AS ts_code`（直通列，PG planner 能把 `WHERE ts_code = ...` 下推到两表索引，无 Seq Scan）。
-    - **必须随视图显式标注并告知调用方**它是 `pit_grade='quasi_pit_single_version_snapshot'`：① 只有 `2019Q1` 起，2019 年缺 2018 基期算不了 TTM；② 数值是 `2026-12-22` 单版最新重述快照（重述偏差比 K2 大）；③ 科目少（`operating_income` 是营业收入非营业总收入，无 `total_ncl`/归母权益/ROE 等）。**它只用于 K2 全量回填完成前的过渡验证或非严格因子的冷启动，正式严格 PIT 回测验收仍等 K2 四表。** balance / cashflow 两张表如过渡期间要用，用同样 SQL 模板加建 `qs_fin_balance_quasi` / `qs_fin_cashflow_quasi` 即可（默认先建 income 一张作验证样板，避免视图泛滥）。
+- **5. 落地（已拍板只选路 A：严格 PIT 主源，单一路径）**
+  - **唯一主源：自建 `vibe.fin_income / fin_balance / fin_cashflow / fin_indicator` 四表**（完整 DDL 见 §13，字段对齐 Vibe `_SCHEMAS` 键名 **`balancesheet`/`cashflow`/`fina_indicator`/`income`**，映射 `fin_balance`↔`balancesheet` 等）：
+    - 新建 `PgFundamentalProvider`（`agent/backtest/loaders/pg_fundamentals.py`）：实现与 `TushareFundamentalProvider` 完全相同的 `describe_table(table) -> TableSchema`（复用 `_SCHEMAS`）与 `_query_pit_cut(table, codes, *, as_of, periods=None, fields=None)`（按 `ts_code IN (...)` + `pit_column <= as_of` + `end_date` 过滤走本地 PG 索引，返回未去重多版本 DataFrame，排序用 `obs_id` 保证同日决胜稳定），这样 Vibe 现成的 `enrich_price_frames_with_fundamentals` **一行不用改**即可从 PG 读取本地 PIT 数据。在 `agent/backtest/engines/base.py:565` 处根据 config 键（`fundamental_provider: 'pg'`，需加进 `runner.py:1793` 已知 config 键白名单；无配置时回退原 Tushare 在线 provider）选择注入。**回测 `enrich` 不允许回退到 QS fuyao 三表。**
+    - 数据抓取成本按前面实测（`ts_code` 显式 `limit=500` 分页 + `offset += len(page_rows)` 空页终止）：约 **3–3.8 万次请求 @ 0.4s ≈ 3.5–4.2 小时**一次性后台跑完（`sync_state` 断点续传）。**每日增量与对拍用 `vibe.fin_report_disclosure` 小表**（存 `disclosure_date` 拉来的 `actual_date`，31 期约 15.4 万行、15 秒全量刷一次）：筛出 `actual_date` 落在近 10 天的 `ts_code`（并并入超 30 天未刷的兜底名单），只对这些股票拉 4 接口增量（通常几百到 2,000 次请求），并与库内 `f_ann_date` 对拍校验。W8d 顺带修复 Vibe 在线 `tushare_fundamentals.py` `_query_pit_cut` 内 `ts_code=code, period=None` 未传 `limit` 导致 100 行默认截断的 bug。
+  - **明确取消路 B 过渡桥**：按用户拍板，**不建** `vibe.qs_fin_income_quasi` 或任何 QS fuyao 三表的回测过渡视图，不搬也不混用 fuyao 三表数据。QS `public.income_statement` 等三张原表保持原样不动（不删、不改、不重复存），仅继续服务 QS 自身与 §6.5 的 LLM 非 PIT 展示（显式 `point_in_time=False`）。
 
 **为什么必须自建而非复用 QS 三表**：§6.5 已用茅台真实数据证明 QS 三表「法定截止日让 FY 与次年 Q1 同日撞车被 `merge_asof` 吞掉」「原地 UPSERT 销毁重述前旧值」「`report_date_ms` 被跨年修订」「缺 `profit_dedt`/归母权益/期末现金/`fina_indicator`」。自建表**直接对齐 Vibe 已定义好的 Tushare `_SCHEMAS` 契约**，等于把 Tushare PIT 能力本地化、可复现化。
 
@@ -1276,7 +1274,7 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 **已拍板生效（本文 §12–§13 已按此定稿更新）**：
 0. ✅ **60 分钟线（用户第 3 条）**：`20260101` 至今窗口接入 QS `stock_minute60_qfq`（只建视图 `vibe.minute60_qfq` 不复制），实现「DB 完整日优先 + 缺口（票、日）粒度动态回退 + 同日日线复权比缩放对齐 qfq + bar_open 标签统一」，完整设计见 §12.3 K6。待用户确认事项：正式环境 `QSTOCK_PG_DSN` 指向的生产实例（本机 5432 快照当前 60m 表为 0 行、日线停在 20261223）；在线回退只走官方源（首选 BaoStock 官方 `frequency=60, adjustflag=3` 严格在 QS 租约互斥下执行；Tushare `stk_mins` 1 次/分钟限频仅作默认关闭的 ≤3 票应急），**明确剔除东财/新浪/腾讯等非官方网页接口**（TPS 低、封 IP 率高，依据 QS 研究文档）。
   - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。（注：在线回退源已按用户随后指示剔除东财等网页源，改用 BaoStock 官方源。）
-- **第 5a 问拍板记录（2026-12-30）**：财务三表主源确认自建 K2 四表（Tushare 2000 积分，真实 `f_ann_date` + 多版本 `content_hash` 保留），吸收 QS `FinancialStatementIndex` 的 `report_type='1'`、`f_ann_date` 门控与 TTM 公式；QS PG 里已下载的 fuyao 三表不做严格 PIT 主源，仅允许通过新增 `vibe.fin_report_disclosure` 真实披露日小表（Tushare `disclosure_date` 31 次请求同步）建过渡桥视图 `vibe.qs_fin_income_quasi` 在 K2 回填期间过渡使用，并显式标注单版本重述与非全字段。巨潮 `getPrbookInfo` 实测已失效（500），不作为依赖。
+- **第 5a 问拍板记录（2026-12-30）**：财务三表主源确认自建 K2 四表（Tushare 2000 积分，真实 `f_ann_date` + 多版本 `content_hash` 保留），吸收 QS `FinancialStatementIndex` 的 `report_type='1'`、`f_ann_date` 门控与 TTM 公式；QS PG 里已下载的 fuyao 三表**不进回测**；用户随后明确拍板**「选 A」**，放弃过渡桥方案，不建 `qs_fin_*_quasi` 视图；`vibe.fin_report_disclosure` 小表仅作为 K2 自身的每日增量预筛与披露日对拍表保留。巨潮 `getPrbookInfo` 实测已失效（500），不作为依赖。
 1. ✅ **Tushare token 可使用**：授权复用 QS `.env` 中的 `TUSHARE_TOKEN`（2000 积分）做 Vibe 补表采集。工程落地上采用环境变量/本地非入库配置注入（绝不写进代码仓库；可选在本地 Vibe 私有 `.env` 写一份供定时调度进程独立读取，不改 QS `.env`）。
 2. ✅ **库/schema 与统一数据源原则**：放在 `qstock_prod` 库，**单一 schema `vibe`，不按市场分 schema**；目标是**建立自己的统一全市场数据源**——**不重复存 QS 已有的数据、相关数据放在一起**。落地形态即 §12.2 定稿：`vibe.*` 下「QS 已有数据只建视图零拷贝 + 缺口域物理表补全」，对外只暴露 `vibe.*` 一套统一代码/日期/单位接口。
 3. ✅ **北交所低成本并入**：北交所主数据、ST/改名史、raw 日线、复权因子、估值、分红送转全部纳入；北交所 qfq 在 `vibe.daily_qfq` 视图里现算不物化。
@@ -1576,7 +1574,7 @@ COMMENT ON TABLE vibe.stock_valuation_daily IS '历史日频个股估值：对�
 
 -- ================= K2 严格 PIT 财务版本表（append-only） =================
 -- K2 / 5a 辅助小表：真实首披露日映射（来自 Tushare disclosure_date，31 期约 15.4 万行，~15 秒同步完）
--- 同时供 K2 每日增量预筛、K2 对拍校验、以及 QS fuyao 三表过渡桥使用。
+-- 供 K2 每日增量预筛与 K2 库内 f_ann_date 对拍校验使用。
 CREATE TABLE IF NOT EXISTS vibe.fin_report_disclosure (
     ts_code VARCHAR(10) NOT NULL,
     report_period VARCHAR(8) NOT NULL CHECK (length(report_period) = 8),
@@ -1817,37 +1815,6 @@ COMMIT;
 GRANT SELECT, INSERT, UPDATE, DELETE ON vibe.fin_report_disclosure TO vibe_ingest;
 GRANT SELECT ON vibe.fin_report_disclosure TO vibe_qstock_ro;
 
--- 5a 过渡桥视图：QS fuyao income 挂接真实首披露日（仅 actual_date，绝不回退 report_date_ms；金额列 _wanyuan 标明万元）
-DO $$
-BEGIN
-    IF to_regclass('public.income_statement') IS NOT NULL THEN
-        EXECUTE $ddl$
-            CREATE OR REPLACE VIEW vibe.qs_fin_income_quasi AS
-            SELECT
-                s.thscode AS ts_code,
-                s.report_period,
-                make_date(substring(s.report_period from 1 for 4)::int, substring(s.report_period from 5 for 2)::int, substring(s.report_period from 7 for 2)::int) AS end_date,
-                d.actual_date AS ann_date,
-                d.actual_date AS f_ann_date,
-                s.operating_income AS operating_income_wanyuan,
-                s.operating_costs AS operating_costs_wanyuan,
-                s.operating_profit AS operating_profit_wanyuan,
-                s.net_profit AS net_profit_wanyuan,
-                s.parent_holder_net_profit AS parent_holder_net_profit_wanyuan,
-                s.basic_eps,
-                'quasi_pit_single_version_snapshot'::text AS pit_grade,
-                'possible_unobserved_in_place_revision'::text AS restatement_bias
-            FROM public.income_statement s
-            INNER JOIN vibe.fin_report_disclosure d
-                    ON d.ts_code = s.thscode
-                   AND d.report_period = s.report_period
-            WHERE d.actual_date IS NOT NULL
-              AND s.report_type = 'quarterly'
-              AND right(s.report_period, 4) IN ('0331', '0630', '0930', '1231')
-        $ddl$;
-        EXECUTE 'GRANT SELECT ON vibe.qs_fin_income_quasi TO vibe_qstock_ro';
-    END IF;
-END $$;
 ```
 
 > **DDL 细节自检说明**：
@@ -1897,4 +1864,8 @@ END $$;
 
 - 在两个隔离临时库（分别带完整列与空表桩的 `public.income_statement`，外加 `balance_sheet`/`cash_flow_statement` 表桩）跑 `b0` + `b1`（`b1` 连跑两遍验证幂等）均通过，临时库与临时角色清理后残留计数为 **0**。
 - 本次演练抓到并修复了一个真实 PG 语法限制：`to_date(text,'YYYYMMDD')` 和 `text::date`（`date_in`）在 PG 中 `provolatile='s'`（STABLE，依赖 `DateStyle` GUC），**不能用于 `GENERATED ALWAYS ... STORED` 生成列**（报 `generation expression is not immutable`）；已改用 IMMUTABLE 函数 `make_date(...)` 生成 `end_date`。
-- 验证通过项：`fin_report_disclosure` 幂等 upsert 与生成 `end_date` 正确；`vibe.qs_fin_income_quasi` 只出 `report_type='quarterly'` 的标准季末行、剔除 `annual` 重复 FY、剔除无 `actual_date` 映射的股票（绝不回退失真 `report_date_ms`）、`ts_code` 直通列谓词下推在 `EXPLAIN` 中两表均走 Index Scan（无 Seq Scan）；只读角色无需 `public.income_statement` 底表直读权限即可查视图，且被 ACL 拒绝写入。
+- 首轮验证通过项（当时含过渡视图，用户拍板选 A 后已删除过渡视图 DDL）：`fin_report_disclosure` 幂等 upsert 与生成 `end_date` 正确；`ts_code` 直通列谓词在 `EXPLAIN` 中走索引扫描；只读角色 ACL 拒绝写入。
+
+### §13 DDL 演练补充记录（选 A 定稿后，临时库）
+
+- 删除 `vibe.qs_fin_income_quasi` 过渡桥视图后重新跑 `b0` + `b1`（两遍幂等）：迁移通过，`fin_report_disclosure` 表正常创建并保留（供 K2 自身预筛/对拍），`to_regclass('vibe.qs_fin_income_quasi') IS NULL` 确认过渡视图不再创建；临时库与临时角色清理后 0 残留。
