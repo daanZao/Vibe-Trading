@@ -345,6 +345,44 @@ def test_history_router_inventory_exposes_only_declared_qstock_intervals():
     assert rows["qstock"]["intervals"] == ["1D", "1H"]
 
 
+def test_calendar_schedule_handles_2026_end_without_truncating():
+    from src.data_gateway.calendars import schedule
+
+    assert schedule("a_share", "2026-12-01", "2026-12-30")[0] == "XSHG"
+    with pytest.raises(ValueError):
+        schedule("a_share", "2026-12-28", "2027-01-05")
+
+
+def test_baostock_60m_parser_keeps_standard_suffixes_and_drops_bad_rows():
+    rows = [
+        ["2026-01-06", "20260106103000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],
+        ["2026-01-06", "20260106113000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],
+        ["2026-01-06", "20260106140000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],
+        ["2026-01-06", "20260106150000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],
+        ["2026-01-06", "20260106120000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],
+        ["2026-01-06", "broken"],
+    ]
+    frame = qstock_loader._parse_baostock_60m_rows(rows)
+    assert [stamp.strftime("%H:%M") for stamp in frame.index] == [
+        "10:30",
+        "11:30",
+        "14:00",
+        "15:00",
+    ]
+    assert len(frame) == 4
+
+
+def test_official_fallback_skips_when_baostock_lease_is_held(monkeypatch, tmp_path):
+    monkeypatch.setenv("QSTOCK_BAOSTOCK_LOCK_DIR", str(tmp_path))
+    (tmp_path / "baostock.lock").write_text("busy")
+    assert (
+        qstock_loader._official_minute60_raw(
+            "600519.SH", "2026-01-06", "2026-01-06"
+        )
+        is None
+    )
+
+
 def test_default_gateway_request_does_not_sample_long_qstock_history(fake_db):
     from src.market_data import fetch_market_data
 

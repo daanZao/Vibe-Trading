@@ -117,7 +117,7 @@ def schedule(market, start, end):
         if not match:
             raise
         safe_end = pd.Timestamp(f"{match.group(1)}-12-31")
-        if pad_start > safe_end:
+        if pad_start > safe_end or upper > safe_end:
             raise
         calendar = calendar_type(start=pad_start, end=safe_end, side="left")
     return name, str(calendar.tz), calendar.schedule.loc[start:end].copy()

@@ -18,11 +18,7 @@ from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-from backtest.loaders.base import (
-    label_intraday_bars,
-    validate_date_range,
-    wants_raw,
-)
+from backtest.loaders.base import label_intraday_bars, validate_date_range
 from backtest.loaders.registry import _A_SHARE_INDEX_CODE, register
 
 logger = logging.getLogger(__name__)
@@ -312,6 +308,48 @@ def _quality_gate(
     return None
 
 
+def _scaled_minute60_day_frame(
+    trade_date: str,
+    daily_row: Optional[Dict[str, Any]],
+    by_suffix: Dict[str, Dict[str, Any]],
+) -> Optional[pd.DataFrame]:
+    if daily_row is None or set(by_suffix) != set(_STANDARD_60M_SUFFIXES):
+        return None
+    daily_close = _as_float(daily_row.get("close"))
+    if daily_close is None or daily_close <= 0:
+        return None
+    last_row = by_suffix["150000"]
+    last_close = _as_float(last_row.get("last_close"))
+    if last_close is None:
+        last_close = _as_float(last_row.get("close"))
+    if last_close is None or last_close <= 0:
+        return None
+    scale = daily_close / last_close
+    records = []
+    for suffix in _STANDARD_60M_SUFFIXES:
+        row = by_suffix[suffix]
+        prices = [_as_float(row.get(key)) for key in ("open", "high", "low", "close")]
+        if any(value is None or value <= 0 for value in prices):
+            return None
+        open_p, high_p, low_p, close_p = prices
+        if high_p < max(open_p, close_p) or low_p > min(open_p, close_p):
+            return None
+        volume = _as_float(row.get("volume"))
+        records.append(
+            {
+                "trade_date": _bar_end_label(trade_date, suffix),
+                "open": open_p * scale,
+                "high": high_p * scale,
+                "low": low_p * scale,
+                "close": close_p * scale,
+                "volume": max(0.0, volume or 0.0) / 100.0,
+            }
+        )
+    frame = pd.DataFrame(records).set_index("trade_date").sort_index()
+    frame.index.name = "trade_date"
+    return frame
+
+
 # ---------------------------------------------------------------------------
 # Loader
 # ---------------------------------------------------------------------------
@@ -361,7 +399,6 @@ class DataLoader:
     ) -> Dict[str, pd.DataFrame]:
         validate_date_range(start_date, end_date)
         if adjustment is not None:
-            wants_raw(adjustment)
             raise ValueError(
                 "qstock daily bars are only served as native multiplicative qfq; "
                 "adjustment='raw' is unsupported"
@@ -569,8 +606,13 @@ class DataLoader:
             return {}
 
         bares = sorted(set(stock_codes.values()))
+        lookback = _compact(
+            (pd.Timestamp(effective_start) - pd.Timedelta(days=_LOOKBACK_DAYS)).strftime(
+                "%Y-%m-%d"
+            )
+        )
         daily_rows = _query_all(
-            _MINUTE60_DAILY_SQL, (bares, start_compact, end_compact)
+            _MINUTE60_DAILY_SQL, (bares, lookback, end_compact)
         )
         minute_rows = _query_all(
             _MINUTE60_RAW_SQL, (bares, start_compact, end_compact)
@@ -594,12 +636,17 @@ class DataLoader:
             if gate_reason:
                 self.fetch_errors[code] = gate_reason
                 continue
+            window_daily = [
+                row
+                for row in code_daily
+                if str(row.get("trade_date") or "") >= start_compact
+            ]
             daily_by_day = {
-                str(row.get("trade_date")): row for row in code_daily
+                str(row.get("trade_date")): row for row in window_daily
             }
-            traded_days = sorted(set(_trading_day_rows(code_daily)))
+            traded_days = sorted(set(_trading_day_rows(window_daily)))
             exempt_count = len(
-                {str(row.get("trade_date")) for row in code_daily}
+                {str(row.get("trade_date")) for row in window_daily}
                 - set(traded_days)
             )
             days = minute_grouped.get(bare, {})
@@ -607,8 +654,12 @@ class DataLoader:
             db_days = 0
             gap_days: List[str] = []
             for day in traded_days:
-                frame = self._minute60_day_frame(
-                    days.get(day, []), daily_by_day.get(day), day
+                by_suffix = {
+                    _bar_suffix(row.get("bar_time")): row
+                    for row in days.get(day, [])
+                }
+                frame = _scaled_minute60_day_frame(
+                    day, daily_by_day.get(day), by_suffix
                 )
                 if frame is None:
                     gap_days.append(day)
@@ -671,56 +722,6 @@ class DataLoader:
                 self.fetch_errors[code] = "minute60_missing"
         return result
 
-    def _minute60_day_frame(
-        self,
-        rows: List[Dict[str, Any]],
-        daily_row: Optional[Dict[str, Any]],
-        trade_date: str,
-    ) -> Optional[pd.DataFrame]:
-        if not rows or daily_row is None:
-            return None
-        daily_close = _as_float(daily_row.get("close"))
-        if daily_close is None or daily_close <= 0:
-            return None
-        by_suffix: Dict[str, Dict[str, Any]] = {}
-        for row in rows:
-            suffix = _bar_suffix(row.get("bar_time"))
-            by_suffix[suffix] = row
-        if set(by_suffix) != set(_STANDARD_60M_SUFFIXES):
-            return None
-        last_close = _as_float(by_suffix["150000"].get("last_close"))
-        if last_close is None:
-            last_close = _as_float(by_suffix["150000"].get("close"))
-        if last_close is None or last_close <= 0:
-            return None
-        scale = daily_close / last_close
-        records = []
-        for suffix in _STANDARD_60M_SUFFIXES:
-            row = by_suffix[suffix]
-            prices = [
-                _as_float(row.get(key))
-                for key in ("open", "high", "low", "close")
-            ]
-            if any(value is None or value <= 0 for value in prices):
-                return None
-            open_p, high_p, low_p, close_p = prices
-            if high_p < max(open_p, close_p) or low_p > min(open_p, close_p):
-                return None
-            volume = _as_float(row.get("volume"))
-            records.append(
-                {
-                    "trade_date": _bar_end_label(trade_date, suffix),
-                    "open": open_p * scale,
-                    "high": high_p * scale,
-                    "low": low_p * scale,
-                    "close": close_p * scale,
-                    "volume": max(0.0, (volume or 0.0)) / 100.0,
-                }
-            )
-        frame = pd.DataFrame(records).set_index("trade_date").sort_index()
-        frame.index.name = "trade_date"
-        return frame
-
     def _fallback_frames(
         self,
         code: str,
@@ -764,8 +765,12 @@ class DataLoader:
                     missing.append(day)
                     continue
                 day_rows = raw.loc[sorted(by_day[day])]
-                frame = self._minute60_fallback_day_frame(
-                    day_rows, daily_by_day.get(day), day
+                by_suffix = {
+                    pd.Timestamp(stamp).strftime("%H%M%S"): row
+                    for stamp, row in day_rows.iterrows()
+                }
+                frame = _scaled_minute60_day_frame(
+                    day, daily_by_day.get(day), by_suffix
                 )
                 if frame is None:
                     missing.append(day)
@@ -774,53 +779,6 @@ class DataLoader:
                     done += 1
         return frames, done, missing
 
-    def _minute60_fallback_day_frame(
-        self,
-        rows: pd.DataFrame,
-        daily_row: Optional[Dict[str, Any]],
-        trade_date: str,
-    ) -> Optional[pd.DataFrame]:
-        if daily_row is None:
-            return None
-        daily_close = _as_float(daily_row.get("close"))
-        if daily_close is None or daily_close <= 0:
-            return None
-        indexed = {}
-        for stamp, row in rows.iterrows():
-            suffix = pd.Timestamp(stamp).strftime("%H%M%S")
-            indexed[suffix] = row
-        if set(indexed) != set(_STANDARD_60M_SUFFIXES):
-            return None
-        last_close = _as_float(indexed["150000"].get("close"))
-        if last_close is None or last_close <= 0:
-            return None
-        scale = daily_close / last_close
-        records = []
-        for suffix in _STANDARD_60M_SUFFIXES:
-            row = indexed[suffix]
-            prices = [
-                _as_float(row.get(key))
-                for key in ("open", "high", "low", "close")
-            ]
-            if any(value is None or value <= 0 for value in prices):
-                return None
-            open_p, high_p, low_p, close_p = prices
-            if high_p < max(open_p, close_p) or low_p > min(open_p, close_p):
-                return None
-            volume = _as_float(row.get("volume"))
-            records.append(
-                {
-                    "trade_date": _bar_end_label(trade_date, suffix),
-                    "open": open_p * scale,
-                    "high": high_p * scale,
-                    "low": low_p * scale,
-                    "close": close_p * scale,
-                    "volume": max(0.0, (volume or 0.0)) / 100.0,
-                }
-            )
-        frame = pd.DataFrame(records).set_index("trade_date").sort_index()
-        frame.index.name = "trade_date"
-        return frame
 
 
 # ---------------------------------------------------------------------------
@@ -863,15 +821,18 @@ def _official_minute60_raw(
             str(Path.home() / ".qstock-mcp"),
         )
     ).expanduser()
-    lock_dir.mkdir(parents=True, exist_ok=True)
     operation_path = lock_dir / "baostock-operation.lock"
     lease_path = lock_dir / "baostock.lock"
-    handle = open(operation_path, "a+")
+    handle = None
+    locked = False
     try:
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        handle = open(operation_path, "a+")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
+        locked = True
         if lease_path.exists():
             return None
         bs_code = _to_baostock_code(code)
@@ -909,9 +870,12 @@ def _official_minute60_raw(
         )
         return None
     finally:
-        try:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-        finally:
+        if handle is not None:
+            if locked:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
             handle.close()
 
 
@@ -932,8 +896,8 @@ def _parse_baostock_60m_rows(rows: List[List[str]]) -> Optional[pd.DataFrame]:
             continue
         digits = re.sub(r"\D", "", time_text)
         if len(digits) >= 14:
-            suffix = digits[8:14] if len(digits) >= 14 else digits[-6:]
-            date_digits = digits[:8] if len(digits) >= 14 else re.sub(r"\D", "", date_text)
+            suffix = digits[8:14]
+            date_digits = digits[:8]
         else:
             date_digits = re.sub(r"\D", "", date_text)
             suffix = digits[-6:]

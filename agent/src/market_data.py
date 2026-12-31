@@ -360,9 +360,6 @@ def _fetch_market_data_direct(
     )
 
     _check_adjustment(adjustment)
-    # qstock serves full local history; keep its default requests unsampled.
-    if source == "qstock" and max_rows == DEFAULT_MAX_ROWS:
-        max_rows = 0
 
     # Pick up MARKET_DATA_ORDER_* overrides that appeared after this module's
     # import (e.g. ~/.vibe-trading/.env loaded lazily, or a Settings PUT in
