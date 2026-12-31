@@ -620,7 +620,12 @@ def _fetch_market_data_direct(
                     if not currency.startswith("UNKNOWN"):
                         entry["quote_currency"] = currency
                         entry["quote_currency_basis"] = "instrument_market_contract"
-            for field in ("timezone", "timestamp_basis"):
+            for field in (
+                "timezone",
+                "timestamp_basis",
+                "clipped_start_date",
+                "effective_start_date",
+            ):
                 if isinstance(frame_attrs.get(field), str) and frame_attrs[field]:
                     entry[field] = frame_attrs[field]
             if extra_provenance:

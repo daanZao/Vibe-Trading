@@ -164,6 +164,7 @@ def validate(
     raw = [row.get("trade_date", row.get("time")) for row in rows]
     excluded = []
     kept = list(rows)
+    off_grid = 0
     if interval in {"1D", "1W", "1M"}:
         expected = frame.index
         if interval != "1D" and len(expected):
@@ -173,6 +174,23 @@ def validate(
             expected = expected[~periods.duplicated(keep="last")]
         expected_values = list(expected.strftime("%Y-%m-%d"))
         observed = [str(value)[:10] for value in raw]
+        off_grid = 0
+        if allow_missing and interval in {"1W", "1M"} and expected_values:
+            freq = "W-SUN" if interval == "1W" else "M"
+            period_final = {
+                pd.Timestamp(value).to_period(freq): value
+                for value in expected_values
+            }
+            observed_stamps = [pd.Timestamp(value) for value in observed]
+            observed_periods = [stamp.to_period(freq) for stamp in observed_stamps]
+            off_grid = sum(
+                1
+                for stamp, period in zip(observed_stamps, observed_periods)
+                if period in period_final
+                and stamp.strftime("%Y-%m-%d") != period_final[period]
+            )
+            expected_values = sorted(str(period) for period in period_final)
+            observed = [str(period) for period in observed_periods]
         meta.update(timestamp_basis="session_date", timezone=exchange_zone)
     else:
         minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1H": 60}.get(interval)
@@ -218,13 +236,14 @@ def validate(
             f"missing_sample={[str(v) for v in sorted(missing)[:3]]}; "
             f"extra_sample={[str(v) for v in sorted(extra)[:3]]}"
         )
-    if missing:
+    if missing or off_grid:
         meta.update(
             coverage_verified=False,
             coverage="exchange_calendar_partial",
             expected_rows=len(expected_values),
             missing_rows=len(missing),
             missing_sample=[str(v) for v in sorted(missing)[:3]],
+            off_grid_rows=off_grid,
             excluded_source_points=excluded,
         )
         return kept, meta

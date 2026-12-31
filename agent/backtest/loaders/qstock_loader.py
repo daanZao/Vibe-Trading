@@ -61,11 +61,9 @@ ORDER BY stock_code, trade_date
 
 _MINUTE60_RAW_SQL = """
 SELECT m.stock_code, m.trade_date, m.bar_time,
-       m.open, m.high, m.low, m.close, m.volume, m.amount,
-       d.close AS daily_close, l.close AS last_close
+       m.open, m.high, m.low, m.close, m.volume,
+       l.close AS last_close
 FROM public.stock_minute60_raw m
-JOIN public.stock_daily_qfq d
-  ON d.stock_code = m.stock_code AND d.trade_date = m.trade_date
 JOIN public.stock_minute60_raw l
   ON l.stock_code = m.stock_code
  AND l.trade_date = m.trade_date
@@ -706,6 +704,7 @@ class DataLoader:
             )
             if clipped:
                 frame.attrs["clipped_start_date"] = original_start
+                frame.attrs["effective_start_date"] = effective_start
             labelled = label_intraday_bars(
                 frame,
                 source="qstock",
@@ -716,6 +715,7 @@ class DataLoader:
             )
             if labelled is not None and clipped:
                 labelled.attrs["clipped_start_date"] = original_start
+                labelled.attrs["effective_start_date"] = effective_start
             if labelled is not None and not labelled.empty:
                 result[code] = labelled
             else:

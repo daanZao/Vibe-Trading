@@ -126,6 +126,10 @@ def plan(codes, start_date, end_date, interval, source):
         raise ValueError("Request settled dates in an ordered range")
     if interval not in INTERVALS:
         raise ValueError("Unsupported historical interval")
+    if source == "qstock" and interval == "1H" and start < date(2026, 1, 1):
+        raise ValueError(
+            "qstock 1H history starts at 2026-01-01; request start_date >= 2026-01-01"
+        )
     parts, routes = [], {}
     upper_rows = 0
     for code in codes:
@@ -229,7 +233,14 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
     if not isinstance(rows, list) or not rows or len(rows) > 10000:
         raise ValueError("Source returned missing, sampled or oversized bars")
     output, stamps = [], []
-    lower = datetime.fromisoformat(start).replace(tzinfo=timezone.utc)
+    effective_start = start
+    if provenance.get("clipped_start_date"):
+        effective_start = provenance.get("effective_start_date") or (
+            "2026-01-01"
+            if provenance.get("source") == "qstock" and interval == "1H"
+            else start
+        )
+    lower = datetime.fromisoformat(effective_start).replace(tzinfo=timezone.utc)
     upper = datetime.fromisoformat(end).replace(tzinfo=timezone.utc) + timedelta(days=1)
     labelled = True
     for row in rows:
@@ -241,7 +252,7 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
             inside = lower <= stamp < upper
         else:
             # An exchange-labelled bar belongs to the chunk by its local day.
-            inside = start <= stamp.date().isoformat() <= end
+            inside = effective_start <= stamp.date().isoformat() <= end
         stamp = stamp.astimezone(timezone.utc)
         if not inside:
             raise ValueError("Source returned a bar outside the requested chunk")
@@ -308,7 +319,7 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         output, calendar_meta = validate(
             output,
             market,
-            start,
+            effective_start,
             end,
             interval,
             provenance,
