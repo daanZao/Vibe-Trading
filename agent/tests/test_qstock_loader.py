@@ -189,6 +189,42 @@ def test_filter_universe_reports_rejections(fake_db):
     assert rejected["000001.SZ"] == "no_valid_rows"
 
 
+def test_label_intraday_bars_accepts_microsecond_index():
+    from backtest.loaders.base import label_intraday_bars
+
+    index = pd.DatetimeIndex(
+        pd.to_datetime(
+            [
+                "2026-01-05 10:30",
+                "2026-01-05 11:30",
+                "2026-01-05 14:00",
+                "2026-01-05 15:00",
+            ]
+        )
+    ).as_unit("us")
+    frame = pd.DataFrame(
+        {
+            "open": [1.0] * 4,
+            "high": [1.0] * 4,
+            "low": [1.0] * 4,
+            "close": [1.0] * 4,
+            "volume": [1.0] * 4,
+        },
+        index=index,
+    )
+    frame.index.name = "trade_date"
+    labelled = label_intraday_bars(
+        frame, source="qstock", code="600519.SH", interval="1H"
+    )
+    assert [stamp.strftime("%H:%M") for stamp in labelled.index] == [
+        "09:30",
+        "10:30",
+        "13:00",
+        "14:00",
+    ]
+    assert str(labelled.index.tz) == "Asia/Shanghai"
+
+
 def test_one_hour_db_complete_and_suspended_days_do_not_call_fallback(
     fake_db, no_fallback
 ):
