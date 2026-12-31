@@ -297,7 +297,7 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         # A recent tail must not pass as an old requested window. This bound
         # catches truncation; it is deliberately NOT a calendar-completeness proof.
         tolerance = timedelta(days=7 if interval not in {"1W", "1M"} else 35)
-        if not allow_missing and (
+        if not (allow_missing and provenance.get("source") == "qstock") and (
             stamps[0] - lower > tolerance or upper - stamps[-1] > tolerance
         ):
             raise ValueError("Source returned a truncated boundary; requested history is missing")

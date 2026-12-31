@@ -603,6 +603,114 @@ def test_one_hour_strict_gap_reaches_provenance(fake_db, monkeypatch):
     assert provenance["non_traded_exempt_day_count"] == 0
 
 
+def test_history_router_non_qstock_truncated_tail_still_raises():
+    from src.data_gateway.history_router import _normalize
+
+    rows = [
+        {
+            "trade_date": "2026-01-05",
+            "open": 10.0,
+            "high": 11.0,
+            "low": 9.0,
+            "close": 10.0,
+            "volume": 100.0,
+        }
+    ]
+    with pytest.raises(ValueError, match="truncated boundary"):
+        _normalize(
+            rows,
+            "600519.SH",
+            "2020-01-01",
+            "2026-01-05",
+            "1D",
+            {"source": "tencent"},
+            "a_share",
+        )
+
+
+def test_baostock_segments_share_one_login_and_record_budget(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    class Result:
+        error_code = "0"
+
+        def __init__(self, date: str):
+            self._rows = [
+                [date, f"{date.replace('-', '')}{suffix}00000", "sh.600519", "20", "21", "19", "20", "500000", "1000"]
+                for suffix in ("103000", "113000", "140000", "150000")
+            ]
+            self._index = -1
+
+        def next(self):
+            self._index += 1
+            return self._index < len(self._rows)
+
+        def get_row_data(self):
+            return self._rows[self._index]
+
+    calls = {"login": 0, "logout": 0, "query": 0}
+
+    class Login:
+        error_code = "0"
+
+    fake = types.ModuleType("baostock")
+    fake.login = lambda: calls.__setitem__("login", calls["login"] + 1) or Login()
+    fake.logout = lambda: calls.__setitem__("logout", calls["logout"] + 1) or Login()
+
+    def query(bs_code, fields, *, start_date, end_date, frequency, adjustflag):
+        calls["query"] += 1
+        assert frequency == "60" and adjustflag == "3"
+        return Result(start_date)
+
+    fake.query_history_k_data_plus = query
+    monkeypatch.setitem(sys.modules, "baostock", fake)
+    monkeypatch.setenv("QSTOCK_BAOSTOCK_LOCK_DIR", str(tmp_path))
+    result = qstock_loader._fetch_minute60_fallback_segments(
+        "600519.SH",
+        [("2026-01-05", "2026-01-05"), ("2026-01-07", "2026-01-07")],
+    )
+    assert len(result) == 2
+    assert all(frame is not None and len(frame) == 4 for frame in result.values())
+    assert calls == {"login": 1, "logout": 1, "query": 2}
+    budget = json.loads((tmp_path / "baostock-budget.json").read_text())
+    assert budget["login"] == 1
+    assert budget["query"] == 2
+    assert budget["logout"] == 1
+    assert budget["total"] == 4
+
+
+def test_baostock_fallback_skips_exhausted_shared_budget(monkeypatch, tmp_path):
+    import sys
+    import types
+
+    class Login:
+        error_code = "0"
+
+    fake = types.ModuleType("baostock")
+    fake.login = lambda: _raise_assert()
+    fake.logout = lambda: Login()
+    monkeypatch.setitem(sys.modules, "baostock", fake)
+    monkeypatch.setenv("QSTOCK_BAOSTOCK_LOCK_DIR", str(tmp_path))
+    budget = {
+        "date": qstock_loader._baostock_budget_today(),
+        "login": 0,
+        "logout": 0,
+        "query": 49_999,
+        "page": 0,
+        "total": 49_999,
+    }
+    (tmp_path / "baostock-budget.json").write_text(json.dumps(budget))
+    result = qstock_loader._fetch_minute60_fallback_segments(
+        "600519.SH", [("2026-01-05", "2026-01-05")]
+    )
+    assert result == {("2026-01-05", "2026-01-05"): None}
+
+
+def _raise_assert():
+    raise AssertionError("budget exhausted must skip login")
+
+
 def test_baostock_60m_parser_keeps_standard_suffixes_and_drops_bad_rows():
     rows = [
         ["2026-01-06", "20260106103000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],

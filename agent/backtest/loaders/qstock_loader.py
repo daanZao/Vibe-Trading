@@ -8,13 +8,16 @@ with a controlled official BaoStock fallback only for true gaps.
 
 from __future__ import annotations
 
+import datetime as dt
+import json
 import logging
 import math
+import os
 import re
 import threading
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -744,14 +747,22 @@ class DataLoader:
             else:
                 segments.append([day])
 
+        ranges: List[Tuple[str, str]] = []
         for segment in segments:
-            seg_start = (
-                f"{segment[0][:4]}-{segment[0][4:6]}-{segment[0][6:8]}"
+            ranges.append(
+                (
+                    f"{segment[0][:4]}-{segment[0][4:6]}-{segment[0][6:8]}",
+                    f"{segment[-1][:4]}-{segment[-1][4:6]}-{segment[-1][6:8]}",
+                )
             )
-            seg_end = (
-                f"{segment[-1][:4]}-{segment[-1][4:6]}-{segment[-1][6:8]}"
-            )
-            raw = _fetch_minute60_fallback(code, seg_start, seg_end)
+        if len(ranges) == 1:
+            raw_results = {
+                ranges[0]: _fetch_minute60_fallback(code, ranges[0][0], ranges[0][1])
+            }
+        else:
+            raw_results = _fetch_minute60_fallback_segments(code, ranges)
+        for segment, (seg_start, seg_end) in zip(segments, ranges):
+            raw = raw_results.get((seg_start, seg_end))
             if raw is None or not isinstance(raw, pd.DataFrame) or raw.empty:
                 missing.extend(segment)
                 continue
@@ -798,20 +809,83 @@ def _to_baostock_code(code: str) -> Optional[str]:
     return f"{exchange.lower()}.{bare}"
 
 
+_BAOSTOCK_BUDGET_FILENAME = "baostock-budget.json"
+_BAOSTOCK_ACTIONS = ("login", "logout", "query", "page")
+_BAOSTOCK_STOP_AT = 50_000
+_CHINA_TZ = dt.timezone(dt.timedelta(hours=8))
+
+
+def _baostock_budget_today() -> str:
+    return dt.datetime.now(_CHINA_TZ).date().isoformat()
+
+
+def _read_baostock_budget(path: Path) -> Dict[str, int]:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        data = {}
+    if not isinstance(data, dict) or data.get("date") != _baostock_budget_today():
+        return {action: 0 for action in _BAOSTOCK_ACTIONS}
+    counts = {}
+    for action in _BAOSTOCK_ACTIONS:
+        value = data.get(action)
+        try:
+            number = int(value) if not isinstance(value, bool) else 0
+        except (TypeError, ValueError):
+            number = 0
+        counts[action] = max(0, number)
+    return counts
+
+
+def _record_baostock_budget(path: Path, updates: Dict[str, int]) -> None:
+    counts = _read_baostock_budget(path)
+    for action, amount in updates.items():
+        if action in counts:
+            counts[action] += max(0, int(amount))
+    payload = {
+        "date": _baostock_budget_today(),
+        **counts,
+        "total": sum(counts.values()),
+        "updated_at": dt.datetime.now(_CHINA_TZ).isoformat(timespec="seconds"),
+    }
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(payload, handle, ensure_ascii=False)
+                handle.write("\n")
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        os.replace(tmp, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        logger.warning("qstock baostock budget write failed: %s", type(exc).__name__)
+
+
 def _fetch_minute60_fallback(
     code: str, start_date: str, end_date: str
 ) -> Optional[pd.DataFrame]:
     """Fetch raw 60m bars for a true gap from the official BaoStock API."""
-    return _official_minute60_raw(code, start_date, end_date)
+    return _fetch_minute60_fallback_segments(
+        code, [(start_date, end_date)]
+    ).get((start_date, end_date))
 
 
-def _official_minute60_raw(
-    code: str, start_date: str, end_date: str
-) -> Optional[pd.DataFrame]:
+def _fetch_minute60_fallback_segments(
+    code: str, segments: List[Tuple[str, str]]
+) -> Dict[Tuple[str, str], Optional[pd.DataFrame]]:
+    """Query several gap segments under one BaoStock login/lease/budget check."""
+    empty = {segment: None for segment in segments}
     try:
         import fcntl
     except ImportError:
-        return None
+        return empty
 
     from src.config.accessor import get_env_value
 
@@ -823,53 +897,78 @@ def _official_minute60_raw(
     ).expanduser()
     operation_path = lock_dir / "baostock-operation.lock"
     lease_path = lock_dir / "baostock.lock"
+    budget_path = lock_dir / _BAOSTOCK_BUDGET_FILENAME
     handle = None
     locked = False
+    logged_in = False
+    bs = None
+    results: Dict[Tuple[str, str], Optional[pd.DataFrame]] = {}
     try:
         lock_dir.mkdir(parents=True, exist_ok=True)
         handle = open(operation_path, "a+")
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return None
+            return empty
         locked = True
         if lease_path.exists():
-            return None
+            return empty
         bs_code = _to_baostock_code(code)
         if bs_code is None:
-            return None
+            return empty
+        budget = _read_baostock_budget(budget_path)
+        if sum(budget.values()) + 3 > _BAOSTOCK_STOP_AT:
+            return empty
         try:
-            import baostock as bs
+            import baostock as bs  # type: ignore[no-redef]
         except ImportError:
-            return None
+            return empty
         login = bs.login()
+        _record_baostock_budget(budget_path, {"login": 1})
         if getattr(login, "error_code", "1") != "0":
-            return None
-        rows: List[List[str]] = []
-        try:
-            result = bs.query_history_k_data_plus(
-                bs_code,
-                "date,time,code,open,high,low,close,volume,amount",
-                start_date=start_date,
-                end_date=end_date,
-                frequency="60",
-                adjustflag="3",
-            )
-            if getattr(result, "error_code", "1") != "0":
-                return None
-            while result.next():
-                rows.append(result.get_row_data())
-        finally:
-            bs.logout()
-        return _parse_baostock_60m_rows(rows)
-    except Exception as exc:  # noqa: BLE001 - fallback failure leaves a reported gap
+            return empty
+        logged_in = True
+        for segment in segments:
+            start_date, end_date = segment
+            _record_baostock_budget(budget_path, {"query": 1})
+            try:
+                result = bs.query_history_k_data_plus(
+                    bs_code,
+                    "date,time,code,open,high,low,close,volume,amount",
+                    start_date=start_date,
+                    end_date=end_date,
+                    frequency="60",
+                    adjustflag="3",
+                )
+                if getattr(result, "error_code", "1") != "0":
+                    results[segment] = None
+                    continue
+                rows: List[List[str]] = []
+                while result.next():
+                    rows.append(result.get_row_data())
+                results[segment] = _parse_baostock_60m_rows(rows)
+            except Exception as exc:  # noqa: BLE001 - one segment fails independently
+                logger.warning(
+                    "qstock minute60 fallback segment failed for %s: %s",
+                    code,
+                    type(exc).__name__,
+                )
+                results[segment] = None
+        return results
+    except Exception as exc:  # noqa: BLE001 - fallback failure leaves reported gaps
         logger.warning(
             "qstock minute60 fallback unavailable for %s: %s",
             code,
             type(exc).__name__,
         )
-        return None
+        return empty
     finally:
+        if logged_in and bs is not None:
+            try:
+                bs.logout()
+            except Exception:  # noqa: BLE001 - best effort after a failed query
+                pass
+            _record_baostock_budget(budget_path, {"logout": 1})
         if handle is not None:
             if locked:
                 try:
@@ -877,6 +976,12 @@ def _official_minute60_raw(
                 except OSError:
                     pass
             handle.close()
+
+
+def _official_minute60_raw(
+    code: str, start_date: str, end_date: str
+) -> Optional[pd.DataFrame]:
+    return _fetch_minute60_fallback(code, start_date, end_date)
 
 
 def _parse_baostock_60m_rows(rows: List[List[str]]) -> Optional[pd.DataFrame]:
