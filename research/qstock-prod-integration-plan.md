@@ -670,7 +670,7 @@ flowchart TD
 |---|---|---|---|
 | **前复权日线（沪深 + 北交所统一出口）** | **视图** `vibe.daily_qfq` | 沪深：分支一直读 `public.stock_daily_qfq`；北交所：分支二用新建的 `daily_raw` × `adj_factor` 在视图里**现算**（标 `qfq_source='local_factor_qfq'`） | **沪深 1,315 万行零复制**（QS 已有直接读）；北交所 QS 本来就没有，现算 ~50 万行也**不物化** |
 | **周频前复权** | **视图** `vibe.weekly_qfq` | `public.stock_weekly_qfq`（275 万行） | **零复制**，只做列名与代码格式映射 |
-| **60 分钟前复权线（`20260101` 起，沪深）** | **视图** `vibe.minute60_qfq`（loader 另做按日缺口动态回退） | `public.stock_minute60_qfq`（QS 033/034 表，零复制） | QS 已有表只建视图，loader 在 `vibe` 视图之上做 DB 完整日 + 在线回退拼接（见 §12.3 K6） |
+| `vibe.minute60_qfq` | **只读视图**（读 `public.stock_minute60_raw` 原始分钟 × 同日 `stock_daily_qfq` 比例 `scale_d`，零复制） | QS 已有 500 万行 raw/qfq 分钟落库；raw 乘日线比例统一换算到 `daily_qfq` 同一价格锚点，规避上游分钟 qfq 因子滞后；原样带裸码 `stock_code` 保证索引下推 |
 | **指数日线**（上证 `000001`、沪深 300 `000300` 基准等） | **视图** `vibe.index_daily` | `public.index_daily` | **零复制** |
 | **交易日历（A 股 / 港股 / 美股）** | **物理表** `vibe.trade_calendar` + Vibe 自带 `exchange_calendars`（运行时） | `vibe.trade_calendar` 为物理表：每个自然日一行（每年完整 365 / 闰年 366 行），三列 `is_open_a`（Tushare `trade_cal` `SSE`）、`is_open_hk`（`hk_tradecal`，**半日市也是 1**）、`is_open_us`（`us_tradecal`，半日市也是 1，实测 2000 积分有权限）；Vibe 运行时内存日历仍走 `exchange_calendars` 保持 `calendar_version` 不变 | **升级原决策为物理表**（见 §12.3 K5）：`index_daily` 只有已发生且已入库的 A 股日期、无未来日期（且本机停在 20261223），QS 也无港/美股日历；物理表仅 **13,879 行（<2 MB）**，与 QS 指数行情零重复 |
 | **申万行业分类（个股 PIT 归属 + L1/L2/L3 目录）** | **物理表** `vibe.sw_industry_member` / `vibe.sw_industry_dict`（~8,094 / 511 行，极轻），对外视图 `vibe.sw_industry_class` / `vibe.sw_industry_meta` 指向这两张表 | Tushare `index_member_all`（doc 335）+ `index_classify`（`src='SW2021'`） | QS 的 Excel 来源表停在 2026-12-11 滞后严重且缺 `out_date`，**不复制也不读它**；Tushare 全量仅 5 次请求 3 秒刷新 |
@@ -1082,19 +1082,25 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 | 项 | 已核实事实与方案约束 |
 |---|---|
 | QS 目标表 | `public.stock_minute60_qfq`（DDL `033_minute_weekly_qfq_tables.sql` + `034_minute60_qfq_upstream_origin.sql` **已在 QS 本地源码树**）。PK `(stock_code, trade_date, bar_time)`，另有索引 `idx_stock_minute60_qfq_date(trade_date)`。`stock_code` **6 位裸码**、`trade_date` **`'YYYYMMDD'` 文本**、`bar_time` **17 位字符串**（如 `'20260601103000000'`，前 8 位日期、第 9–16 位 `HHMMSS` 为 **bar 收盘时刻**、后 3 位毫秒）。 |
-| 价格/量/金额口径 | 价格 `numeric(30,10)`（#451 后上游 `adjustflag=2` 初始化 + 事件重锚 `local_reanchor`，与 `stock_daily_qfq` **同锚点**）；`volume` 为 **未复权股数**（BaoStock `adjustflag=2` 不改 volume，日线已实测 qfq volume == raw volume = 4,384,460）；`amount` 单位为 **万元**（对外视图统一换算 `amount_yuan = amount * 10000`）；`preclose` 列存在但分钟上游常为 NULL（Vibe 回测 `1H` 不依赖分钟 `preclose`，需要时用上一根 close 或日线 `preclose`）。 |
+| 价格/量/金额口径（重要修订） | **`stock_minute60_raw` 才是稳定的价格基底**：raw 四价均为未复权价（`float8`），`volume` 为**股**，`amount` 在 `stock_minute60_raw` 中实测也是**万元**（600519 10:30 量 968,401 股、均价 ~1540、amount `149,184.098` 万元）。**实测发现 `stock_minute60_qfq` 部分个股的上游复权因子滞后、与日线 `stock_daily_qfq` 不同尺度**：在真实 `main` 库全量 1,250,424 个（票、日）对拍 15:00 bar close vs 日线 qfq close，有 **772 个偏差 >50bp、237 个偏差 >5%**（典型如 `002528` 在 `2026-06-01` 分钟 qfq close `3.39018` vs 日线 qfq close `4.35` 差 22%，而当日 `stock_minute60_raw` close 恰为 `4.35` 与日线一致；`301158` 分钟 qfq `16.3516` vs 日线 `16.47`）。因此 **`vibe.minute60_qfq` 不直接用 `stock_minute60_qfq` 的价，而用 `stock_minute60_raw` × 当日日线缩放比 `scale_d = stock_daily_qfq.close(d) / raw_1500_close(d)` 逐日换算到日线 qfq 同一价格水平**（对 OHLC 缩放、volume 不缩放保持股数，数学上严格保证与日线同尺度，且与回退片段的 `scale_d` 公式完全统一）。`preclose` 分钟常为 NULL 不使用。 |
 | 窗口与 Universe | QS `MINUTE60_WINDOW_START = '20260101'`（Spec #354 / ADR 0036 / #390 / #451 / #496 一致）：**只覆盖 `20260101` 至今、沪深 A 股、排除北交所**。因此 `.BJ` 代码的 `1H` 不查此表，直接走回退；`20260101` 之前的日期直接走回退。 |
 | 上游到达时间 | 当日 60m 上游 **20:00 才齐**，#496 计划放进 `close` 批（20:30 跑）。因此**当日收盘后 20:30 之前**（以及当天盘中）当天在 DB 里尚未完整落库——属正常「尚未落库窗口」，不是脏数据。 |
 | QS 行级特殊列 | `adjustflag` ∈ `{2,3}`（#451 允许少量行级 `3` 混合存在，不一刀切拒整票）；`adjustment_status` ∈ `{NULL,'reanchor_pending','factor_unverified'}`；`tradestatus/is_st/turnover_rate` 在分钟行常为 NULL（**判停牌必须查日线 `stock_daily_qfq.tradestatus` 或 `vibe.trade_calendar`+日线行，不能用分钟表 `tradestatus`**）。 |
-| **本机实测差异（务必注意）** | #451 关闭评论记录当时的生产 `qstock_prod` 已回填 `stock_minute60_qfq` 与 `stock_minute60_raw` **各 4,939,020 行（5,226 只，`20260105–20261225`）**。但**本机当前 5432 端口的 `qstock_prod`** 实测：`stock_minute60_qfq` **0 行**、`stock_minute60_raw` **0 行**、`index_minute60` 表**不存在**（035–038 类迁移未跑）、`stock_daily_qfq` 最大日期停在 **`20261223`**，且 **5433 端口无服务监听**（`Connection refused`，而 QS #458 提到生产目标为 `localhost:5433/qstock_prod`）。**本机这份库是停在 2026-12-23/24 的快照，不是 #451 写满 60m 的那个生产实例。** 若 Vibe 正式 `QSTOCK_PG_DSN` 连本机 5432，60m 会 100% 走回退——本方案能优雅降级照常工作，但上线前必须跟用户确认生产 `QSTOCK_PG_DSN` 真正指向哪个主机/端口。 |
+| **本机双库实测对比（2026-12-31 上午已恢复备份验证）** | ① **旧本机库 `localhost:5432/qstock_prod`（保持原样未覆盖，已先完整备份）**：`stock_minute60_qfq/raw` 均 0 行、`index_minute60` 不存在、日线停在 `20261223`（2026-12-23/24 旧快照）。已用 `pg_dump -Fc` 备份至 **`~/Documents/workspace/project_q_stock/DBbackup/qstock_prod-local-backup-20261231-091909.dump`**（717MB，`pg_restore --list` 校验通过，SHA256 `8b6bb85b…6858` 记在同名 `.sha256` 旁文件）。<br>② **新恢复库 `localhost:5432/qstock_prod-main`**（库名含连字符，SQL 标识符需加双引号，URI DSN 写作 `postgresql://localhost:5432/qstock_prod-main` 可直接连接）：从远端 `main` 分支长期运行生产库备份 `qstock_prod-main-20261231-063430/backup.dump`（PG 18.7 自定义格式，备份 sha256 与 manifest 完全一致）恢复，**manifest 里全部 40 张表的行数与恢复后实测 100% 逐一相等（0 差异）**。共 **45 张 public 基础表**（含 `index_minute60`、`consensus_forecast`、`overseas_daily`、`stock_fund_flow` 等 main 分支新表），数据已更新到 **`20261230`**：`stock_daily_qfq` **13,178,761** 行（`20120104–20261230`），`stock_minute60_raw` 与 `stock_minute60_qfq` **各 5,001,696 行**（`20260105–20261230`、5,226 只，`index_minute60` 8,352 行/9 指数，`stock_daily_raw` 94,032 行覆盖 `20261207–20261230`）。`stock_minute60_raw` 上 0 行 NULL OHLC/volume、0 行 OHLC 逻辑倒挂，PK `(stock_code, trade_date, bar_time)` 与 `idx_stock_minute60_qfq_date(trade_date)` 均在。**K6 与 Vibe 接入目标应以这份 `qstock_prod-main`（或同源远端 `main` 生产库）结构为准，不要连旧的 `qstock_prod` 快照**（正式 `QSTOCK_PG_DSN` 最终指向本地恢复库还是远端实时库，上线时由用户拍板）。 |
 | #496 代码状态 | issue #496（把 `run_minute60_daily` 加进每日 `close` 批）当前 **OPEN**；实测 QS `origin/main`、全部本地分支与全部 worktree 源码中**均尚无 `run_minute60_daily` 函数**，也无关联 PR（代码可能在用户提到的尚未推送的本地工作树里）。不影响接口设计：表结构（033/034）与数据契约（17 位 bar_time、4 根标准时刻、20260101 窗口）已经确定，动态切换按该契约编码即可。 |
 
-**K6.2 统一出口视图 `vibe.minute60_qfq`（只读视图、零复制）**
+**K6.2 统一出口视图 `vibe.minute60_qfq`（raw 分钟按日线比例换算 qfq、零复制）**
 
-按 §12.2「QS 已有只建视图」铁律，在 `vibe` schema 建**只读视图** `vibe.minute60_qfq`（DDL 见 §13，带 `to_regclass` 存在性守卫，QS 尚未跑 033 迁移时迁移脚本也不报错）：
-- 输出原生 **`stock_code`（6 位裸码，放第一列供索引下推）**、`ts_code`（`'600519.SH'`）、`trade_date`（保留原生 `'YYYYMMDD'` 文本供 QS 索引，同时给 `trade_date_iso`）、`bar_time`、`bar_end_hhmm`（`'10:30'/'11:30'/'14:00'/'15:00'`）、`open/high/low/close`（转 float8）、`volume`（股）、`amount_yuan`（`amount*10000`）、`adjustflag`、`value_origin`、`adjustment_status`。
-- **查询索引铁律与日线一致**：loader SQL 必须用 `WHERE stock_code = ANY(%s) AND trade_date >= %s AND trade_date <= %s`（原生列条件，PG 规划器在 PK `(stock_code, trade_date, bar_time)` 与 `idx_stock_minute60_qfq_date(trade_date)` 之间按统计信息选最优索引；临时库演练已确认不走全表 Seq Scan），**禁止只按计算列 `ts_code` 或 `trade_date_iso` 过滤**（无法下推）。`trade_date` 是字符串，传 `'20260101'` 格式 `'YYYYMMDD'`（字符串比较等价于日期比较）。
-- 角色权限：`b0` 角色脚本里对 `public.stock_minute60_qfq` 的 `GRANT SELECT` 也放在 `IF to_regclass(...) IS NOT NULL` 守卫里（若 QS 还没跑 033 就先跑 b0，补跑 QS 033 后重跑一次 b0 即可，幂等）。
+在 `vibe` schema 建**只读视图** `vibe.minute60_qfq`（DDL 见 §13，带 `to_regclass` 存在性守卫，QS 未跑 033 迁移时迁移脚本不报错）：
+- **底层数据源为 `public.stock_minute60_raw` + `public.stock_daily_qfq`（而非 `stock_minute60_qfq`）**：
+  - 每根 bar 的复权缩放系数 `scale_d = d.close / NULLIF(l.close, 0)`，其中 `d` 是同日 `stock_daily_qfq` 日线，`l` 是同日 15:00 收盘的 raw 分钟行（用精确主键等值连接 `l.bar_time = m.trade_date || '150000000'` 命中 PK 最后一列）。
+  - `open/high/low/close` 输出 `(m.price * scale_d)::double precision`，`volume` 输出原始股数 `m.volume`（不缩放），`amount_yuan = m.amount * 10000`（万元→元）。
+  - 过滤条件 **`m.close > 0 AND l.close > 0`**（同时剔除零价停牌占位 bar）。
+  - 输出列保留原生 `stock_code`（第一列，供索引下推）、`ts_code`（`'600519.SH'`）、`trade_date`（原生 `'YYYYMMDD'` 文本）、`trade_date_iso`、`bar_time`（17 位原串）、`bar_end_hhmm`（`'10:30'/'11:30'/'14:00'/'15:00'`）、缩放后 OHLC、`volume`、`amount_yuan`，以及 `scale_factor`（`scale_d`）与 `price_basis='daily_anchor_qfq'` 标识。下游行转换**固定用 `stock_daily_qfq` 锚点**，不依赖上游分钟 qfq 因子，所以天然没有 `reanchor_pending` / `local_reanchor` 混杂问题。
+- **已在真实 `qstock_prod-main`（5M 行分钟表）上 `EXPLAIN (ANALYZE)` 验证**：单票拉一年（茅台 `600519` 2026 全年 964 根）**执行耗时 2.03 ms**，`m` 与 `d` 均走 `(stock_code, trade_date)` PK 索引，`l` 15:00 收盘行 `l.bar_time = m.trade_date || '150000000'` 也走 PK 且被 PG `Memoize` 缓存 4 根内复用（723 次命中 / 241 次查询）。抽查 `301158` 2026-06-01 四根缩放后 close：`16.73, 16.62, 16.50, 16.47`——**15:00 收盘 `16.47` 与日线 `daily_qfq.close` 精确相等**（而原 `stock_minute60_qfq` 是 `16.3516` 偏差）。
+- **查询索引铁律**：loader SQL 用 `WHERE stock_code = ANY(%s) AND trade_date >= %s AND trade_date <= %s`（原生列 `'YYYYMMDD'` 字符串谓词），禁止只按计算列 `ts_code` 或 `trade_date_iso` 过滤。
+- **角色权限**：`b0` 对 `public.stock_minute60_raw` 与 `public.stock_daily_qfq` 的 `GRANT SELECT` 放在 `to_regclass` 守卫里（幂等，可补跑）。
+
 
 **K6.3 「数据库有没有 / 全不全」的判定：先用日线成交事实豁免「本就没交易」的日子，绝不盲目触发外部请求**
 
@@ -1106,14 +1112,13 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
    - `d` 不是 A 股交易日（`vibe.trade_calendar.is_open_a != 1`）；
    - `d` 在该股票上市日之前（`vibe.sec_master.list_date IS NOT NULL AND d < list_date`；K4 表提供，防新股上市前 200 天被误判成「60m 缺失」去全网狂抓）；
    - **`d` 当天该票在日线表里根本没有行**（`public.stock_daily_qfq` 与 `vibe.daily_raw` 均无行——前面已证实 QS 长停牌股的常见形态是「长停后段直接缺日线行」而非 `tradestatus=0` 行！只看 `tradestatus=0` 会漏掉长停牌）；
-   - 日线行存在且 `stock_daily_qfq.tradestatus = 0`（QS 停牌双形态中的 0 行分钟情形同样豁免；若停牌日 DB 里存了 4 根平盘 bar，也按 `volume=0`/平盘规则过滤掉，不进回测成交序列、不塞给回退源）。
-2. **DB 完整可用日（`db_days`，直接用 PG）**：只有「**当天日线明确有成交（日线行存在且 `volume > 0`）**」才进入这里的完整性与真缺口判定。完整日必须同时满足下面 4 条（对齐 QS ADR 0036 / `_check_stock_bar_day` 官方判据并加强）：
+   - 日线行存在且满足停牌判据：`stock_daily_qfq.tradestatus = 0` **或 `volume IS NULL OR volume <= 0`**（分钟层全天 `volume=0 / close=0` 的停牌占位零价 bar 就属于这一类；实测在 `qstock_prod-main` 里所有 263 个不满足干净条件的（票、日）100% 对应日线 `volume` 空/0 或 `tradestatus=0`，全部豁免，不进回测也不塞给回退源）。
+2. **DB 完整可用日（`db_days`，直接用 PG）**：只有「**当天日线明确有成交（日线行存在、`volume > 0` 且 `COALESCE(tradestatus,1) != 0`）**」才进入这里的完整性判定。完整日必须同时满足下面 4 条（已按 `qstock_prod-main` 真实数据校准）：
    - 该日**恰好 4 根**且 `bar_time` 第 9–16 位（`HHMMSS`）后缀集合精确等于 `('103000000','113000000','140000000','150000000')`（即 `10:30/11:30/14:00/15:00` 各一根，无重复无多根）。
-   - `open/high/low/close` 全部 `> 0` 且满足 OHLC 大小关系（`low <= least(open,close)`、`high >= greatest(open,close)`），`volume IS NOT NULL AND volume >= 0`。
-   - **该票在请求窗口内没有任何 `adjustment_status IS NOT NULL`（`reanchor_pending` / `factor_unverified`）的行**（QS 官方一旦非空即整票窗口不就绪；若窗口内存在 pending 行，该票该窗口的 DB 分钟行不直接使用，相关日转入受控回退，按自建 `vibe.adj_factor` 自算 qfq 保证不被未重锚价格污染）。
+   - 在 `stock_minute60_raw` 上 `open/high/low/close` 全部 `> 0`、无 NULL 且满足 OHLC 大小关系（`low <= least(open,close)`、`high >= greatest(open,close)`），15:00 收盘行存在且 `close > 0`（保证 `scale_d` 有效非零）。**因统一视图底层改为 raw 分钟乘日线比例，不再受 `stock_minute60_qfq` 上游 qfq 因子滞后或 `adjustment_status` 影响**（日线 `stock_daily_qfq` 自身的 `adjustflag/adjustment_status` 门禁仍按 §6.1 日线规则执行）。
    - **量能对拍（可选开关 `QSTOCK_MINUTE60_VOLUME_CHECK`，默认开）**：当日 `sum(bar.volume)` 与 `COALESCE(vibe.daily_raw.volume, public.stock_daily_raw.volume)`（两边单位都是**股**）满足 `abs(sum_vol - dvol) <= greatest(100.0, dvol * 0.001)`（QS 官方 0.1% + 100 股容差）。`COALESCE` 让 K1 补表覆盖 `20260101` 起整个窗口（QS `stock_daily_raw` 只覆盖 `20261207` 起）；若两张 raw 表都没有该日参考值则跳过 volume 判据但记 `volume_check_skipped=True`。
    - **实现**：用**一条分组 SQL** 对 `stock_code = ANY(%s) AND trade_date BETWEEN %s AND %s` 做 `GROUP BY stock_code, trade_date` 聚合（原生 `stock_code`/`trade_date` 谓词走索引），再与日线当日行（一次 `WHERE stock_code = ANY(...) AND trade_date BETWEEN ...` 查出 `volume/tradestatus`）在 Python 侧一次算清每票的 `db_days`、`fallback_days`、`non_traded_exempt_days`。**绝不调 QS MCP `query_minute60_qfq`**（单票默认 limit 200 / 上限 1000 行按 `DESC` 截断，一年约 960 根逼近上限，年初会被悄悄截掉）。
-3. **真缺口日（`fallback_days`）**：日线明确有成交（`volume > 0`）、但 DB 分钟行不满足上面任一质量条件（缺 1–3 根、OHLC 异常、量对拍不符或窗口内 pending 导致 DB 不可信）的日子。**只有这一类才允许进入受控回退**。有了远端补全库（用户已确认远端已补全 `20260101` 至今）+ 上述日线豁免，预期真缺口极少。
+3. **真缺口日（`fallback_days`）**：日线明确有成交、但 DB 分钟行不满足上面质量条件（缺 1–3 根、OHLC 非正或异常、量对拍不符）的日子。**只有这一类才允许进入受控回退**。在真实恢复的 `qstock_prod-main` 上实测：2026-01-05 至 2026-12-30 间日线明确成交的（票、日）共 **1,250,171 个**，其中 **1,250,161 个 DB 干净命中（命中率 99.9992%）**，真缺口仅 **10 个（票、日）**，且全部集中在 **2 只 12 月下旬新上市股票**（`301639` 缺 `12-23` 至 `12-30` 共 6 天、`688815` 缺 `12-25` 至 `12-30` 共 4 天，均为 #451 回填之后的新股）。按日线成交量 >0 豁免后，全市场一整年的 60m 在线回退压力小到仅需补这 2 只票的几段短窗口！
 
 **K6.4 缺口回退：彻底移除东财等非官方网页接口，只走官方/授权渠道**
 
@@ -1368,7 +1373,8 @@ QS 已有相关研究：#450（2000 积分最小权限核验，CLOSED）、#461�
 
 **已拍板生效（本文 §12–§13 已按此定稿更新）**：
 0. ✅ **60 分钟线（用户第 3 条）**：`20260101` 至今窗口接入 QS `stock_minute60_qfq`（只建视图 `vibe.minute60_qfq` 不复制），实现「DB 完整日优先 + 缺口（票、日）粒度动态回退 + 同日日线复权比缩放对齐 qfq + bar_open 标签统一」，完整设计见 §12.3 K6。待用户确认事项：正式环境 `QSTOCK_PG_DSN` 指向的生产实例（本机 5432 快照当前 60m 表为 0 行、日线停在 20261223）；在线回退只走官方源（首选 BaoStock 官方 `frequency=60, adjustflag=3` 严格在 QS 租约互斥下执行；Tushare `stk_mins` 1 次/分钟限频仅作默认关闭的 ≤3 票应急），**明确剔除东财/新浪/腾讯等非官方网页接口**（TPS 低、封 IP 率高，依据 QS 研究文档）。
-  - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。（注：在线回退源已按用户随后指示剔除东财等网页源，改用 BaoStock 官方源。）
+  - **2026-12-30 16:22 用户补充**：真正补全了 `20260101` 至今 A 股 60m 线的库在**远端**，用户明早会取一份它的备份恢复到本地后继续研究验证（届时需只读核对恢复库的端口/库名、`stock_minute60_qfq` 行数与日期覆盖、索引、K6.3 完整日命中率及 `adjustment_status` 分布，再确定正式 `QSTOCK_PG_DSN`）。
+  - **2026-12-31 09:22 恢复完成**：备份已恢复为独立库 **`"qstock_prod-main"`（本机 5432 端口）**，manifest 40 表行数 100% 核对一致；本机原 `qstock_prod` 未动并已先备份到 `DBbackup/qstock_prod-local-backup-20261231-091909.dump`。K6 已按该真实库实测修订为 **`stock_minute60_raw` × 日线比例换算视图**（DB 日命中率 99.9992%，仅 2 只 12 月下旬新股共 10 个（票、日）需回退），详见 K6.1–K6.3。（注：在线回退源已按用户随后指示剔除东财等网页源，改用 BaoStock 官方源。）
 - **第 5c 问拍板记录（2026-12-30）**：用户指出 QS 申万 Excel 行业分类有延迟（实测 `updated_at=2026-12-11 16:40:48`、最大 `effective_date=2026-10-14`），指定直接从 Tushare `index_member_all`（doc 335）取申万行业分类（含 PIT）。实测 2000 积分 `is_new=Y` 一次拉 5,896 行（含 366 只 BJ）、`is_new=N` 一次拉 2,198 行（`out_date` 全非空），最新 `in_date=20261225`，`(ts_code,in_date)` 零重复；`index_classify` L1/L2/L3（31/134/346）全可用。定稿：新建 `vibe.sw_industry_member` 与 `vibe.sw_industry_dict` 物理表，视图 `vibe.sw_industry_class`/`sw_industry_meta` 改指这两张表，Vibe `industry_loader` 加预取 `membership` 注入参数并默认 PG 本地优先。
 - **第 5b 问拍板与勘误记录（2026-12-30）**：用户指出 `market_snapshot` 本质是看盘实时快照、`market_boards` 是申万官网申万一级/二级指数行情，并提出板块估值用 Tushare `index_dailybasic`（doc 327）。经 API 实测核实：`index_dailybasic` 字段更丰富（含 `pe_ttm`/股本/两种换手率，比申万多 `pe_ttm`、少 `dividend_yield`），但**只含 37 个宽基指数、不含申万 801 系**（`801010.SI` 实测返回 0 行），且市值单位为**元**、股本单位为**股**（与 `daily_basic` 万元/万股差 10,000 倍），单次上限 **3,000 行**；Tushare `sw_daily` 在 2000 积分下无权限（40203）。定稿：宽基建物理表 `vibe.index_valuation_daily`（`index_dailybasic`），申万 L1/L2 估值只读视图 `vibe.sw_board_valuation` 零复制映射 `public.sw_board_valuation`，历史缺口由 **QS 侧**走申万官网 `index_analysis_report` 接口按**季度窗口 + `page_size=2000` + 间隔 ≥1.5s**回补（实测上游单页可返回 ≥50,000 行，QS 之前 1000 行上限只是客户端 `_PAGE_SIZE=50×_MAX_PAGES=20` 的客户端护栏；官网连续大页抓取约 18 次后出现 15s 超时，故须保守节流，不写 `public` 表从 Vibe 侧写）。
 - **第 5a 问拍板记录（2026-12-30）**：财务三表主源确认自建 K2 四表（Tushare 2000 积分，真实 `f_ann_date` + 多版本 `content_hash` 保留），吸收 QS `FinancialStatementIndex` 的 `report_type='1'`、`f_ann_date` 门控与 TTM 公式；QS PG 里已下载的 fuyao 三表**不进回测**；用户随后明确拍板**「选 A」**，放弃过渡桥方案，不建 `qs_fin_*_quasi` 视图；`vibe.fin_report_disclosure` 小表仅作为 K2 自身的每日增量预筛与披露日对拍表保留。巨潮 `getPrbookInfo` 实测已失效（500），不作为依赖。
@@ -1445,8 +1451,8 @@ GRANT SELECT ON public.stock_daily_qfq, public.index_daily TO vibe_ingest;
 -- 60 分钟线视图底表（QS 033/034 迁移可能尚未执行，存在才授权；补跑 QS 033 后重跑本脚本即可，幂等）
 DO $$
 BEGIN
-    IF to_regclass('public.stock_minute60_qfq') IS NOT NULL THEN
-        EXECUTE 'GRANT SELECT ON public.stock_minute60_qfq TO vibe_owner, vibe_qstock_ro';
+    IF to_regclass('public.stock_minute60_raw') IS NOT NULL THEN
+        EXECUTE 'GRANT SELECT ON public.stock_minute60_raw TO vibe_owner, vibe_qstock_ro';
     END IF;
 END $$;
 ```
@@ -1835,24 +1841,34 @@ FROM public.index_daily s;
 -- 查询铁律：必须带原生 stock_code 条件（WHERE stock_code = ANY(...) AND trade_date BETWEEN 'YYYYMMDD' ...）命中 PK！
 DO $$
 BEGIN
-    IF to_regclass('public.stock_minute60_qfq') IS NOT NULL THEN
+    IF to_regclass('public.stock_minute60_raw') IS NOT NULL
+       AND to_regclass('public.stock_daily_qfq') IS NOT NULL THEN
         EXECUTE $ddl$
 CREATE OR REPLACE VIEW vibe.minute60_qfq AS
-SELECT s.stock_code,  -- 6 位原生裸码放第一列，供 loader 索引下推
-       CASE WHEN s.stock_code LIKE '6%' THEN s.stock_code || '.SH'
-            WHEN s.stock_code LIKE '4%' OR s.stock_code LIKE '8%' OR s.stock_code LIKE '92%'
-              THEN s.stock_code || '.BJ'
-            ELSE s.stock_code || '.SZ' END AS ts_code,
-       s.trade_date,  -- 原生 'YYYYMMDD' 文本，直接对应 PK/索引
-       to_date(s.trade_date, 'YYYYMMDD') AS trade_date_iso,
-       s.bar_time,    -- 17 位原串，如 '20260601103000000'（收盘时刻）
-       substring(s.bar_time from 9 for 2) || ':' || substring(s.bar_time from 11 for 2) AS bar_end_hhmm,  -- '10:30' 等收盘时刻
-       s.open::double precision AS open, s.high::double precision AS high,
-       s.low::double precision AS low, s.close::double precision AS close,
-       s.volume,
-       s.amount * 10000.0 AS amount_yuan,  -- 万元 → 元
-       s.adjustflag, s.value_origin, s.adjustment_status, s.source, s.updated_at
-FROM public.stock_minute60_qfq s
+SELECT m.stock_code,  -- 原生 6 位裸码第一列，供 loader 索引下推
+       CASE WHEN m.stock_code LIKE '6%' THEN m.stock_code || '.SH'
+            WHEN m.stock_code LIKE '4%' OR m.stock_code LIKE '8%' OR m.stock_code LIKE '92%'
+              THEN m.stock_code || '.BJ'
+            ELSE m.stock_code || '.SZ' END AS ts_code,
+       m.trade_date,  -- 原生 'YYYYMMDD' 文本，直接对应 PK
+       to_date(m.trade_date, 'YYYYMMDD') AS trade_date_iso,
+       m.bar_time,    -- 17 位原串，如 '20260601103000000'
+       substring(m.bar_time from 9 for 2) || ':' || substring(m.bar_time from 11 for 2) AS bar_end_hhmm,
+       (m.open  * (d.close::double precision / NULLIF(l.close, 0)))::double precision AS open,
+       (m.high  * (d.close::double precision / NULLIF(l.close, 0)))::double precision AS high,
+       (m.low   * (d.close::double precision / NULLIF(l.close, 0)))::double precision AS low,
+       (m.close * (d.close::double precision / NULLIF(l.close, 0)))::double precision AS close,
+       m.volume,      -- 原始股数，不随价格缩放
+       m.amount * 10000.0 AS amount_yuan,  -- 万元 → 元
+       (d.close::double precision / NULLIF(l.close, 0)) AS scale_factor,
+       'daily_anchor_qfq'::text AS price_basis
+FROM public.stock_minute60_raw m
+JOIN public.stock_daily_qfq d
+  ON d.stock_code = m.stock_code AND d.trade_date = m.trade_date
+JOIN public.stock_minute60_raw l
+  ON l.stock_code = m.stock_code AND l.trade_date = m.trade_date
+ AND l.bar_time = m.trade_date || '150000000'
+WHERE m.close > 0 AND l.close > 0;
 $ddl$;
         EXECUTE 'GRANT SELECT ON vibe.minute60_qfq TO vibe_qstock_ro';
     END IF;
@@ -2070,3 +2086,9 @@ GRANT SELECT ON vibe.fin_report_disclosure TO vibe_qstock_ro;
 
 - 更新后的 `b0` + `b1` 在临时库连跑两遍（幂等）通过，**临时库里故意不创建 `public.sw_industry_class` 与 `public.sw_industry_meta` 表**，验证新视图对 QS 旧行业表实现 100% 零依赖（b0 中也已移除对这两张表的 SELECT 授权）。
 - 模拟 `vibe_ingest` 单事务快照替换（`DELETE` + `INSERT`）：写入沪深 `'000001.SZ'`（银行）与北交所 `'920001.BJ'`（电子/面板）样本，关闭 Seq Scan 下 `WHERE ts_code=...` 走索引；只读角色 `vibe_qstock_ro` 通过视图 `vibe.sw_industry_class` 读出 `('920001.BJ', '920001', '850831', '电子')`，通过 `vibe.sw_industry_meta` 读出层级名映射；只读角色尝试 `DELETE` 被 ACL 拒绝。演练后临时库与角色清理残留为 0。
+
+#### K6 在真实恢复的 `qstock_prod-main` 上的核验与临时克隆库演练记录（2026-12-31 上午）
+
+1. **本地 `qstock_prod` 先备份**：备份文件 `~/Documents/workspace/project_q_stock/DBbackup/qstock_prod-local-backup-20261231-091909.dump`（717MB，sha256 `8b6bb85bfa11358470bf95b002e1000a9bcfe5df49c2e511e7046f6ad03a6858`），原库保持未动。
+2. **恢复为新库 `"qstock_prod-main"`**：按用户要求还原到本机新库（库名带连字符，SQL 里写 `"qstock_prod-main"`，DSN `postgresql://localhost:5432/qstock_prod-main`），PG 18.7 与远端一致，恢复耗时约 87 秒，`--no-owner --no-privileges` 完成，manifest 40 张表行数逐一核对 **0 差异**，随后对该新库执行了 `ANALYZE` 保证执行计划统计信息准确。
+3. **真库实测驱动 K6 关键修订**：对拍 5M 行分钟数据后发现 `stock_minute60_qfq` 有 772 个（票、日）15:00 收盘与日线 qfq 偏差 >50bp（237 个 >5%，源于上游分钟 qfq 因子滞后）以及 894 根 OHLC<=0 的停牌占位零价 bar；而 `stock_minute60_raw` 0 行 NULL/逻辑异常。因此视图改为 **`stock_minute60_raw` × `scale_d`**。在临时克隆库（从 `qstock_prod-main` 克隆，演练后立即删除，0 残留）里跑 `b1` 两遍幂等通过，视图对 `301158` 2026-06-01 输出 `10:30/11:30/14:00/15:00` 收盘价 `16.73 / 16.62 / 16.50 / 16.47`（与日线 qfq 收盘 `16.47` 精确一致），单票全年查询执行 4.86ms 全走 PK 索引，`000656` 停牌零价日正确返回 0 行。
