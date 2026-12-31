@@ -628,6 +628,17 @@ def _fetch_market_data_direct(
             ):
                 if isinstance(frame_attrs.get(field), str) and frame_attrs[field]:
                     entry[field] = frame_attrs[field]
+            for field in (
+                "db_day_count",
+                "fallback_day_count",
+                "non_traded_exempt_day_count",
+            ):
+                value = frame_attrs.get(field)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    entry[field] = value
+            missing_days = frame_attrs.get("missing_1h_days")
+            if isinstance(missing_days, (list, tuple)):
+                entry["missing_1h_days"] = [str(day) for day in missing_days]
             if extra_provenance:
                 entry.update(extra_provenance)
             provenance[symbol] = entry

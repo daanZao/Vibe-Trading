@@ -534,6 +534,75 @@ def test_one_hour_clipped_start_reaches_provenance_and_normalize(
         plan(["600519.SH"], "2025-12-01", "2026-01-06", "1H", "qstock")
 
 
+def test_history_router_allows_a_share_1h_closure_at_window_edge():
+    from src.data_gateway.history_router import _normalize
+
+    rows = [
+        {
+            "trade_date": "2026-10-08T09:30:00+08:00",
+            "open": 10.0,
+            "high": 11.0,
+            "low": 9.0,
+            "close": 10.0,
+            "volume": 100.0,
+        }
+    ]
+    out, meta = _normalize(
+        rows,
+        "600519.SH",
+        "2026-10-01",
+        "2026-10-09",
+        "1H",
+        {
+            "source": "qstock",
+            "timezone": "Asia/Shanghai",
+            "timestamp_basis": "bar_open",
+        },
+        "a_share",
+    )
+    assert len(out) == 1
+    assert meta["coverage"] == "exchange_calendar_partial"
+
+
+def test_one_hour_strict_gap_reaches_provenance(fake_db, monkeypatch):
+    from src.market_data import fetch_market_data
+
+    daily = [
+        {"stock_code": "600519", "trade_date": "20260105", "close": 10.0, "preclose": 10.0, "volume": 1_000_000, "tradestatus": 1, "adjustflag": 2},
+        {"stock_code": "600519", "trade_date": "20260106", "close": 10.0, "preclose": 10.0, "volume": 1_000_000, "tradestatus": 1, "adjustflag": 2},
+    ]
+    minute = [
+        _minute_row("600519", "20260105", suffix, 20.0 + i, last_close=23.0)
+        for i, suffix in enumerate(("103000", "113000", "140000", "150000"))
+    ]
+    fake_db(
+        lambda sql, params: minute
+        if "FROM public.stock_minute60_raw m" in sql
+        else daily
+    )
+    monkeypatch.setenv("QSTOCK_MINUTE60_STRICT_DB", "true")
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("strict DB mode must not call fallback")
+
+    monkeypatch.setattr(qstock_loader, "_fetch_minute60_fallback", forbidden)
+    payload = fetch_market_data(
+        codes=["600519.SH"],
+        start_date="2026-01-05",
+        end_date="2026-01-06",
+        source="qstock",
+        interval="1H",
+        loader_resolver=lambda _name: DataLoader,
+        fallback_chain_provider=lambda _name: ["qstock"],
+        include_provenance=True,
+    )
+    provenance = payload["_provenance"]["600519.SH"]
+    assert provenance["missing_1h_days"] == ["20260106"]
+    assert provenance["db_day_count"] == 1
+    assert provenance["fallback_day_count"] == 0
+    assert provenance["non_traded_exempt_day_count"] == 0
+
+
 def test_baostock_60m_parser_keeps_standard_suffixes_and_drops_bad_rows():
     rows = [
         ["2026-01-06", "20260106103000000", "sh.600519", "20", "21", "19", "20", "500000", "1000"],

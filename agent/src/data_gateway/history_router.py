@@ -242,6 +242,11 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         )
     lower = datetime.fromisoformat(effective_start).replace(tzinfo=timezone.utc)
     upper = datetime.fromisoformat(end).replace(tzinfo=timezone.utc) + timedelta(days=1)
+    allow_missing = False
+    if market != "crypto":
+        from backtest.loaders.registry import _A_SHARE_INDEX_CODE
+
+        allow_missing = market == "a_share" and not _A_SHARE_INDEX_CODE.match(str(symbol))
     labelled = True
     for row in rows:
         raw = row.get("trade_date")
@@ -292,7 +297,9 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         # A recent tail must not pass as an old requested window. This bound
         # catches truncation; it is deliberately NOT a calendar-completeness proof.
         tolerance = timedelta(days=7 if interval not in {"1W", "1M"} else 35)
-        if stamps[0] - lower > tolerance or upper - stamps[-1] > tolerance:
+        if not allow_missing and (
+            stamps[0] - lower > tolerance or upper - stamps[-1] > tolerance
+        ):
             raise ValueError("Source returned a truncated boundary; requested history is missing")
     meta = {
         **provenance,
@@ -313,9 +320,7 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         meta.update(timezone=provenance["timezone"], timestamp_basis="bar_open")
     if market != "crypto":
         from .calendars import validate
-        from backtest.loaders.registry import _A_SHARE_INDEX_CODE
 
-        allow_missing = market == "a_share" and not _A_SHARE_INDEX_CODE.match(str(symbol))
         output, calendar_meta = validate(
             output,
             market,
