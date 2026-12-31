@@ -360,6 +360,9 @@ def _fetch_market_data_direct(
     )
 
     _check_adjustment(adjustment)
+    # qstock serves full local history; keep its default requests unsampled.
+    if source == "qstock" and max_rows == DEFAULT_MAX_ROWS:
+        max_rows = 0
 
     # Pick up MARKET_DATA_ORDER_* overrides that appeared after this module's
     # import (e.g. ~/.vibe-trading/.env loaded lazily, or a Settings PUT in
@@ -775,6 +778,8 @@ def fetch_market_data(
     from src.data_gateway.reads import owned_source
 
     _check_adjustment(adjustment)
+    if source == "qstock" and max_rows == DEFAULT_MAX_ROWS:
+        max_rows = 0
     params = dict(codes=codes, start_date=start_date, end_date=end_date,
                   source=source, interval=interval, max_rows=max_rows)
     if adjustment is not None:

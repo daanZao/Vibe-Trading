@@ -3,6 +3,7 @@
 from datetime import timedelta
 from importlib import import_module
 import json
+import re
 from pathlib import Path
 
 _POLICY = json.loads(Path(__file__).with_name("calendars.json").read_text())
@@ -105,7 +106,20 @@ def schedule(market, start, end):
     lower, upper = pd.Timestamp(start), pd.Timestamp(end)
     # Padding permits an all-weekend/holiday request; never create the default
     # multi-decade calendar or its materialized all-minutes property.
-    calendar = calendar_type(start=lower - timedelta(days=7), end=upper + timedelta(days=7), side="left")
+    pad_start = lower - timedelta(days=7)
+    try:
+        calendar = calendar_type(start=pad_start, end=upper + timedelta(days=7), side="left")
+    except ValueError as exc:
+        # exchange_calendars holiday tables end at a calendar year; a request
+        # near that boundary must still resolve its known sessions instead of
+        # failing because of the +7 day padding.
+        match = re.search(r"only recorded to the year (\d{4})", str(exc))
+        if not match:
+            raise
+        safe_end = pd.Timestamp(f"{match.group(1)}-12-31")
+        if pad_start > safe_end:
+            raise
+        calendar = calendar_type(start=pad_start, end=safe_end, side="left")
     return name, str(calendar.tz), calendar.schedule.loc[start:end].copy()
 
 

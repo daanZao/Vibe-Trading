@@ -10,6 +10,7 @@
     }
   },
   "markets": {
+    "a_share": "XSHG",
     "us_equity": "XNYS",
     "hk_equity": "XHKG",
     "ca_equity": "XTSE",
@@ -116,6 +117,10 @@
     "baostock": {
       "timezone": "Asia/Shanghai", "timestamp_basis": "bar_end",
       "evidence": "history adapter code (src/data_gateway/history_source.py) admits a chunk only when its labels equal the bar-end grid 09:35..11:30, 13:05..15:00 Beijing wall time; the backtest loader itself serves daily bars only"
+    },
+    "qstock": {
+      "timezone": "Asia/Shanghai", "timestamp_basis": "bar_end",
+      "evidence": "qstock_prod stock_minute60_raw.bar_time is a 17-digit Asia/Shanghai bar close at 10:30/11:30/14:00/15:00; the loader relabels to bar opens"
     },
     "sina": {"intraday": false},
     "finnhub": {"intraday": false},

@@ -33,6 +33,7 @@ CONTRACT_SUITES = {
     "nobitex": "test_nobitex_loader.py",
     "okx": "test_okx_loader_bounded.py",
     "pykrx": "test_pykrx_loader.py",
+    "qstock": "test_qstock_loader.py",
     "sina": "test_sina_loader.py",
     "tencent": "test_tencent_loader.py",
     "tiingo": "test_tiingo_loader.py",
