@@ -173,6 +173,7 @@ def test_index_fetch_uses_index_daily(fake_db):
     assert calls[0][1][0] == ["000300"]
     assert_loader_contract(frame, context="qstock index")
     assert frame.attrs["adjustment"] == "raw"
+    assert frame["volume"].iloc[0] == 10.0  # index shares → declared lots
 
 
 def test_filter_universe_reports_rejections(fake_db):
@@ -351,6 +352,69 @@ def test_calendar_schedule_handles_2026_end_without_truncating():
     assert schedule("a_share", "2026-12-01", "2026-12-30")[0] == "XSHG"
     with pytest.raises(ValueError):
         schedule("a_share", "2026-12-28", "2027-01-05")
+
+
+def test_one_hour_gate_uses_lookback_previous_close(monkeypatch, no_fallback):
+    calls = []
+    daily = [
+        {
+            "stock_code": "600519",
+            "trade_date": "20251231",
+            "close": 10.0,
+            "preclose": 10.0,
+            "volume": 1_000_000,
+            "tradestatus": 1,
+            "adjustflag": 2,
+        },
+        {
+            "stock_code": "600519",
+            "trade_date": "20260105",
+            "close": 10.0,
+            "preclose": 12.0,
+            "volume": 1_000_000,
+            "tradestatus": 1,
+            "adjustflag": 2,
+        },
+    ]
+
+    def query(sql, params):
+        calls.append((sql, params))
+        return daily if "m.bar_time" not in sql else []
+
+    monkeypatch.setattr(qstock_loader, "_query_all", query)
+    monkeypatch.setenv("QSTOCK_PG_DSN", "postgresql://readonly@localhost/qstock_prod")
+    loader = DataLoader()
+    assert loader.fetch(["600519.SH"], "2026-01-01", "2026-01-06", interval="1H") == {}
+    assert loader.fetch_errors["600519.SH"] == "preclose_continuity_break"
+    daily_calls = [params for sql, params in calls if "m.bar_time" not in sql]
+    assert daily_calls and daily_calls[0][1] == "20251117"
+
+
+def test_history_router_allows_a_share_suspended_session_as_unverified():
+    from src.data_gateway.history_router import _normalize
+
+    rows = [
+        {
+            "trade_date": "2026-01-05",
+            "open": 10.0,
+            "high": 11.0,
+            "low": 9.0,
+            "close": 10.0,
+            "volume": 100.0,
+        }
+    ]
+    out, meta = _normalize(
+        rows,
+        "600519.SH",
+        "2026-01-05",
+        "2026-01-06",
+        "1D",
+        {"source": "qstock"},
+        "a_share",
+    )
+    assert len(out) == 1
+    assert meta["coverage_verified"] is False
+    assert meta["coverage"] == "exchange_calendar_partial"
 
 
 def test_baostock_60m_parser_keeps_standard_suffixes_and_drops_bad_rows():

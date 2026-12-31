@@ -123,7 +123,9 @@ def schedule(market, start, end):
     return name, str(calendar.tz), calendar.schedule.loc[start:end].copy()
 
 
-def validate(rows, market, start, end, interval, provenance, *, prepared=None):
+def validate(
+    rows, market, start, end, interval, provenance, *, prepared=None, allow_missing=False
+):
     """Check every session/bar, exposing any excluded non-trading close points.
 
     Args:
@@ -134,6 +136,8 @@ def validate(rows, market, start, end, interval, provenance, *, prepared=None):
         interval: Case-sensitive bar interval.
         provenance: Source and observed timestamp timezone/basis metadata.
         prepared: Optional schedule owned by the current request, never global.
+        allow_missing: Mark missing sessions as partial/unverified instead of
+            raising (used for A-share stock suspensions).
 
     Returns:
         Kept rows and coverage metadata. Unsupported calendars or unknown
@@ -206,12 +210,23 @@ def validate(rows, market, start, end, interval, provenance, *, prepared=None):
         meta.update(timestamp_basis="bar_open", timezone=zone)
     missing = set(expected_values) - set(observed)
     extra = set(observed) - set(expected_values)
-    if missing or extra or len(observed) != len(set(observed)):
+    duplicates = len(observed) - len(set(observed))
+    if extra or duplicates or (missing and not allow_missing):
         raise CalendarCoverageError(
             f"{name} calendar grid mismatch: missing={len(missing)}, extra={len(extra)}, "
-            f"duplicates={len(observed) - len(set(observed))}; "
+            f"duplicates={duplicates}; "
             f"missing_sample={[str(v) for v in sorted(missing)[:3]]}; "
             f"extra_sample={[str(v) for v in sorted(extra)[:3]]}"
         )
+    if missing:
+        meta.update(
+            coverage_verified=False,
+            coverage="exchange_calendar_partial",
+            expected_rows=len(expected_values),
+            missing_rows=len(missing),
+            missing_sample=[str(v) for v in sorted(missing)[:3]],
+            excluded_source_points=excluded,
+        )
+        return kept, meta
     meta.update(coverage_verified=True, expected_rows=len(expected_values), excluded_source_points=excluded)
     return kept, meta

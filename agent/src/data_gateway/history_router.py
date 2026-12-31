@@ -302,8 +302,18 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         meta.update(timezone=provenance["timezone"], timestamp_basis="bar_open")
     if market != "crypto":
         from .calendars import validate
+        from backtest.loaders.registry import _A_SHARE_INDEX_CODE
 
-        output, calendar_meta = validate(output, market, start, end, interval, provenance)
+        allow_missing = market == "a_share" and not _A_SHARE_INDEX_CODE.match(str(symbol))
+        output, calendar_meta = validate(
+            output,
+            market,
+            start,
+            end,
+            interval,
+            provenance,
+            allow_missing=allow_missing,
+        )
         meta.update(calendar_meta)
     return output, meta
 

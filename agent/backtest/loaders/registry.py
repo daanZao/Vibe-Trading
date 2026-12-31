@@ -679,6 +679,7 @@ def get_loader_cls_with_fallback(source: str) -> Type[Any]:
             "wallex": "Wallex's public endpoint was unreachable. It quotes in "
             "Toman (TMN) and has no substitute — check network access "
             "to api.wallex.ir.",
+            "qstock": "Set QSTOCK_PG_DSN to the local qstock_prod PostgreSQL connection string.",
         }.get(source, "")
         raise NoAvailableSourceError(
             f"Data source '{source}' is unavailable and does not fall back to a "

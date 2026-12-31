@@ -558,7 +558,7 @@ class DataLoader:
                     "high": high_p,
                     "low": low_p,
                     "close": close_p,
-                    "volume": volume,
+                    "volume": volume / 100.0,
                 }
             )
         if not records:
