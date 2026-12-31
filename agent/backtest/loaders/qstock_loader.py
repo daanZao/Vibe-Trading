@@ -917,7 +917,8 @@ def _fetch_minute60_fallback_segments(
         if bs_code is None:
             return empty
         budget = _read_baostock_budget(budget_path)
-        if sum(budget.values()) + 3 > _BAOSTOCK_STOP_AT:
+        # 1 login + 1 query per segment + 1 logout.
+        if sum(budget.values()) + 2 + len(segments) > _BAOSTOCK_STOP_AT:
             return empty
         try:
             import baostock as bs  # type: ignore[no-redef]

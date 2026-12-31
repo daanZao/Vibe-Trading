@@ -707,6 +707,41 @@ def test_baostock_fallback_skips_exhausted_shared_budget(monkeypatch, tmp_path):
     assert result == {("2026-01-05", "2026-01-05"): None}
 
 
+def test_baostock_fallback_reserves_full_multi_segment_budget(
+    monkeypatch, tmp_path
+):
+    import sys
+    import types
+
+    class Login:
+        error_code = "0"
+
+    def fail_login():
+        raise AssertionError("near-cap multi-segment session must skip login")
+
+    fake = types.ModuleType("baostock")
+    fake.login = fail_login
+    fake.logout = lambda: Login()
+    monkeypatch.setitem(sys.modules, "baostock", fake)
+    monkeypatch.setenv("QSTOCK_BAOSTOCK_LOCK_DIR", str(tmp_path))
+    budget = {
+        "date": qstock_loader._baostock_budget_today(),
+        "login": 0,
+        "logout": 0,
+        "query": 49_996,
+        "page": 0,
+        "total": 49_996,
+    }
+    (tmp_path / "baostock-budget.json").write_text(json.dumps(budget))
+    segments = [
+        ("2026-01-05", "2026-01-05"),
+        ("2026-01-07", "2026-01-07"),
+        ("2026-01-09", "2026-01-09"),
+    ]
+    result = qstock_loader._fetch_minute60_fallback_segments("600519.SH", segments)
+    assert result == {segment: None for segment in segments}
+
+
 def _raise_assert():
     raise AssertionError("budget exhausted must skip login")
 
