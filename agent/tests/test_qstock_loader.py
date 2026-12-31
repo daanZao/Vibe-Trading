@@ -135,12 +135,30 @@ def test_daily_quality_gate_flags_continuity_and_adjustflag(fake_db):
     rows = [_daily_row("600519", "20260105", 10.0, preclose=10.0, adjustflag=3)]
     fake_db(lambda sql, params: rows)
     loader = DataLoader()
-    assert loader.fetch(["600519.SH"], "2026-01-05", "2026-01-06")
-    assert loader.fetch_errors == {}
+    assert loader.fetch(["600519.SH"], "2026-01-05", "2026-01-06") == {}
+    assert loader.fetch_errors["600519.SH"] == "mixed_adjustflag_in_window"
 
     rows = [_daily_row("600519", "20260105", 10.0, preclose=10.0, adjustflag=0)]
     fake_db(lambda sql, params: rows)
     assert DataLoader().fetch(["600519.SH"], "2026-01-05", "2026-01-06") == {}
+
+
+def test_daily_preclose_tolerance_passes_at_2bp_and_rejects_above(fake_db):
+    rows = [
+        _daily_row("600519", "20260105", 10.0, preclose=10.0),
+        _daily_row("600519", "20260106", 10.0, preclose=10.0019),  # < 2bp
+    ]
+    fake_db(lambda sql, params: rows)
+    assert DataLoader().fetch(["600519.SH"], "2026-01-05", "2026-01-06")
+
+    rows = [
+        _daily_row("600519", "20260105", 10.0, preclose=10.0),
+        _daily_row("600519", "20260106", 10.0, preclose=10.0021),  # > 2bp
+    ]
+    fake_db(lambda sql, params: rows)
+    loader = DataLoader()
+    assert loader.fetch(["600519.SH"], "2026-01-05", "2026-01-06") == {}
+    assert loader.fetch_errors["600519.SH"] == "preclose_continuity_break"
 
 
 def test_daily_suspended_bar_gets_zero_volume(fake_db):
@@ -288,7 +306,7 @@ def test_one_hour_gap_fallback_uses_same_scale_and_bar_open_grid(
     def fallback(code, start_date, end_date):
         fallback_calls.append((code, start_date, end_date))
         rows = [
-            {"open": 20.0 + i, "high": 21.0 + i, "low": 19.0 + i, "close": 20.0 + i, "volume": 500_000}
+            {"open": 20.0 + i, "high": 21.0 + i, "low": 19.0 + i, "close": 20.0 + i, "volume": 250_000}
             for i in range(4)
         ]
         index = pd.DatetimeIndex(
@@ -318,6 +336,33 @@ def test_one_hour_gap_fallback_uses_same_scale_and_bar_open_grid(
     # Both DB and fallback use daily_close / raw_1500_close = 10 / 23.
     assert frame["close"].iloc[0] == pytest.approx(20.0 * 10.0 / 23.0)
     assert frame["close"].iloc[4] == pytest.approx(20.0 * 10.0 / 23.0)
+
+
+def test_one_hour_volume_mismatch_is_treated_as_gap(fake_db, monkeypatch):
+    daily = [
+        {"stock_code": "600519", "trade_date": "20260105", "close": 10.0, "preclose": 10.0, "volume": 1_000_000, "tradestatus": 1, "adjustflag": 2},
+    ]
+    minute = [
+        _minute_row("600519", "20260105", suffix, 20.0 + i, last_close=23.0, volume=250_000)
+        for i, suffix in enumerate(("103000", "113000", "140000", "150000"))
+    ]
+    minute[0]["volume"] = 500_000  # sum 1.25M vs daily 1M, >0.1%
+    fake_db(
+        lambda sql, params: minute
+        if "FROM public.stock_minute60_raw m" in sql
+        else daily
+    )
+    calls = []
+
+    def fallback(code, start_date, end_date):
+        calls.append((code, start_date, end_date))
+        return None
+
+    monkeypatch.setattr(qstock_loader, "_fetch_minute60_fallback", fallback)
+    loader = DataLoader()
+    assert loader.fetch(["600519.SH"], "2026-01-05", "2026-01-05", interval="1H") == {}
+    assert calls == [("600519.SH", "2026-01-05", "2026-01-05")]
+    assert loader.fetch_errors["600519.SH"] == "minute60_missing"
 
 
 def test_one_hour_strict_db_never_calls_fallback(fake_db, monkeypatch):

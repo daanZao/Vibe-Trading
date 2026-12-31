@@ -32,7 +32,7 @@ _STOCK_CODE_RE = re.compile(r"^(\d{6})\.(SH|SZ|BJ)$", re.IGNORECASE)
 _MINUTE60_WINDOW_START = "2026-01-01"
 _STANDARD_60M_SUFFIXES = ("103000", "113000", "140000", "150000")
 _LOOKBACK_DAYS = 45
-_PRECLOSE_TOLERANCE = 0.003
+_PRECLOSE_TOLERANCE = 0.0002
 
 _DAILY_SQL = """
 SELECT stock_code, trade_date, open, high, low, close, preclose, volume,
@@ -293,7 +293,7 @@ def _quality_gate(
         close = _as_float(row.get("close"))
         if trade_date >= start_compact:
             flag = row.get("adjustflag")
-            if flag is not None and int(flag) not in (2, 3):
+            if flag is not None and int(flag) != 2:
                 return "mixed_adjustflag_in_window"
             preclose = _as_float(row.get("preclose"))
             if (
@@ -318,6 +318,15 @@ def _scaled_minute60_day_frame(
         return None
     daily_close = _as_float(daily_row.get("close"))
     if daily_close is None or daily_close <= 0:
+        return None
+    daily_volume = _as_float(daily_row.get("volume"))
+    total_volume = sum(
+        _as_float(by_suffix[suffix].get("volume")) or 0.0
+        for suffix in _STANDARD_60M_SUFFIXES
+    )
+    if daily_volume is not None and abs(total_volume - daily_volume) > max(
+        100.0, daily_volume * 0.001
+    ):
         return None
     last_row = by_suffix["150000"]
     last_close = _as_float(last_row.get("last_close"))
