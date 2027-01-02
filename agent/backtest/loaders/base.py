@@ -524,6 +524,10 @@ def label_intraday_bars(
     zone = exchange_timezone(code, declared_timezone)
     out = frame.copy()
     index = pd.DatetimeIndex(out.index)
+    # ``asi8`` below assumes nanosecond values; newer pandas parses string
+    # timestamps at microsecond resolution, which would be read as 1970.
+    if getattr(index, "unit", "ns") != "ns" and hasattr(index, "as_unit"):
+        index = index.as_unit("ns")
     if index.tz is None:
         native = zone if clock["timezone"] == "exchange" else clock["timezone"]
         index = index.tz_localize(native, ambiguous="raise", nonexistent="raise")

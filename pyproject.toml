@@ -43,6 +43,7 @@ dependencies = [
     "duckdb>=1.2.0",
     "scikit-learn>=1.3.0",
     "tushare>=1.2.89",
+    "psycopg2-binary>=2.9,<3",
     "requests>=2.31.0",
     "yfinance>=0.2.30",
     "akshare>=1.12.0",
