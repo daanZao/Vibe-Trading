@@ -52,6 +52,7 @@ EXCLUDED_PUBLIC_SOURCES = {
     # Reads the local SQLite store that `python -m src.br_data sync` fills
     # from B3's COTAHIST files; it never calls a network endpoint itself.
     "b3_cotahist": "local br-data store, synced separately",
+    "qstock": "local qstock_prod PostgreSQL, not a public endpoint",
 }
 DEPENDENCIES = {
     "akshare": "akshare",

@@ -257,6 +257,7 @@ class TestFallbackChains:
             "yahoo",
             "akshare",
             "tushare",
+            "qstock",
             "local",
         ]
         assert FALLBACK_CHAINS["us_equity"] == [

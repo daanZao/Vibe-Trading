@@ -131,6 +131,7 @@ per-source skill.
 | tiingo | US equities | Yes (`TIINGO_API_KEY`) | Unrestricted | data-routing |
 | fmp | US equities | Yes (`FMP_API_KEY`) | Unrestricted | data-routing |
 | gildata | A-shares (前复权 dailies), HK equities (raw), CN indices | Token + market quotes enabled in Settings; only when the user requests `source="gildata"`, no fallback | Gildata MCP API | data-routing |
+| qstock | A-shares (native qfq daily + 2026+ 60m from local qstock_prod PostgreSQL) | No (`QSTOCK_PG_DSN` local DSN) | Local PostgreSQL | data-routing (explicit `source="qstock"`) |
 
 ## Historical borrow and derivatives
 

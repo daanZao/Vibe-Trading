@@ -3,6 +3,7 @@
 from datetime import timedelta
 from importlib import import_module
 import json
+import re
 from pathlib import Path
 
 _POLICY = json.loads(Path(__file__).with_name("calendars.json").read_text())
@@ -105,11 +106,26 @@ def schedule(market, start, end):
     lower, upper = pd.Timestamp(start), pd.Timestamp(end)
     # Padding permits an all-weekend/holiday request; never create the default
     # multi-decade calendar or its materialized all-minutes property.
-    calendar = calendar_type(start=lower - timedelta(days=7), end=upper + timedelta(days=7), side="left")
+    pad_start = lower - timedelta(days=7)
+    try:
+        calendar = calendar_type(start=pad_start, end=upper + timedelta(days=7), side="left")
+    except ValueError as exc:
+        # exchange_calendars holiday tables end at a calendar year; a request
+        # near that boundary must still resolve its known sessions instead of
+        # failing because of the +7 day padding.
+        match = re.search(r"only recorded to the year (\d{4})", str(exc))
+        if not match:
+            raise
+        safe_end = pd.Timestamp(f"{match.group(1)}-12-31")
+        if pad_start > safe_end or upper > safe_end:
+            raise
+        calendar = calendar_type(start=pad_start, end=safe_end, side="left")
     return name, str(calendar.tz), calendar.schedule.loc[start:end].copy()
 
 
-def validate(rows, market, start, end, interval, provenance, *, prepared=None):
+def validate(
+    rows, market, start, end, interval, provenance, *, prepared=None, allow_missing=False
+):
     """Check every session/bar, exposing any excluded non-trading close points.
 
     Args:
@@ -120,6 +136,8 @@ def validate(rows, market, start, end, interval, provenance, *, prepared=None):
         interval: Case-sensitive bar interval.
         provenance: Source and observed timestamp timezone/basis metadata.
         prepared: Optional schedule owned by the current request, never global.
+        allow_missing: Mark missing sessions as partial/unverified instead of
+            raising (used for A-share stock suspensions).
 
     Returns:
         Kept rows and coverage metadata. Unsupported calendars or unknown
@@ -146,6 +164,7 @@ def validate(rows, market, start, end, interval, provenance, *, prepared=None):
     raw = [row.get("trade_date", row.get("time")) for row in rows]
     excluded = []
     kept = list(rows)
+    off_grid = 0
     if interval in {"1D", "1W", "1M"}:
         expected = frame.index
         if interval != "1D" and len(expected):
@@ -155,6 +174,23 @@ def validate(rows, market, start, end, interval, provenance, *, prepared=None):
             expected = expected[~periods.duplicated(keep="last")]
         expected_values = list(expected.strftime("%Y-%m-%d"))
         observed = [str(value)[:10] for value in raw]
+        off_grid = 0
+        if allow_missing and interval in {"1W", "1M"} and expected_values:
+            freq = "W-SUN" if interval == "1W" else "M"
+            period_final = {
+                pd.Timestamp(value).to_period(freq): value
+                for value in expected_values
+            }
+            observed_stamps = [pd.Timestamp(value) for value in observed]
+            observed_periods = [stamp.to_period(freq) for stamp in observed_stamps]
+            off_grid = sum(
+                1
+                for stamp, period in zip(observed_stamps, observed_periods)
+                if period in period_final
+                and stamp.strftime("%Y-%m-%d") != period_final[period]
+            )
+            expected_values = sorted(str(period) for period in period_final)
+            observed = [str(period) for period in observed_periods]
         meta.update(timestamp_basis="session_date", timezone=exchange_zone)
     else:
         minutes = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1H": 60}.get(interval)
@@ -192,12 +228,24 @@ def validate(rows, market, start, end, interval, provenance, *, prepared=None):
         meta.update(timestamp_basis="bar_open", timezone=zone)
     missing = set(expected_values) - set(observed)
     extra = set(observed) - set(expected_values)
-    if missing or extra or len(observed) != len(set(observed)):
+    duplicates = len(observed) - len(set(observed))
+    if extra or duplicates or (missing and not allow_missing):
         raise CalendarCoverageError(
             f"{name} calendar grid mismatch: missing={len(missing)}, extra={len(extra)}, "
-            f"duplicates={len(observed) - len(set(observed))}; "
+            f"duplicates={duplicates}; "
             f"missing_sample={[str(v) for v in sorted(missing)[:3]]}; "
             f"extra_sample={[str(v) for v in sorted(extra)[:3]]}"
         )
+    if missing or off_grid:
+        meta.update(
+            coverage_verified=False,
+            coverage="exchange_calendar_partial",
+            expected_rows=len(expected_values),
+            missing_rows=len(missing),
+            missing_sample=[str(v) for v in sorted(missing)[:3]],
+            off_grid_rows=off_grid,
+            excluded_source_points=excluded,
+        )
+        return kept, meta
     meta.update(coverage_verified=True, expected_rows=len(expected_values), excluded_source_points=excluded)
     return kept, meta

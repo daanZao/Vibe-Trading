@@ -624,9 +624,25 @@ def _fetch_market_data_direct(
                     if not currency.startswith("UNKNOWN"):
                         entry["quote_currency"] = currency
                         entry["quote_currency_basis"] = "instrument_market_contract"
-            for field in ("timezone", "timestamp_basis"):
+            for field in (
+                "timezone",
+                "timestamp_basis",
+                "clipped_start_date",
+                "effective_start_date",
+            ):
                 if isinstance(frame_attrs.get(field), str) and frame_attrs[field]:
                     entry[field] = frame_attrs[field]
+            for field in (
+                "db_day_count",
+                "fallback_day_count",
+                "non_traded_exempt_day_count",
+            ):
+                value = frame_attrs.get(field)
+                if isinstance(value, int) and not isinstance(value, bool):
+                    entry[field] = value
+            missing_days = frame_attrs.get("missing_1h_days")
+            if isinstance(missing_days, (list, tuple)):
+                entry["missing_1h_days"] = [str(day) for day in missing_days]
             if extra_provenance:
                 entry.update(extra_provenance)
             provenance[symbol] = entry
@@ -779,6 +795,8 @@ def fetch_market_data(
     from src.data_gateway.reads import owned_source
 
     _check_adjustment(adjustment)
+    if source == "qstock" and max_rows == DEFAULT_MAX_ROWS:
+        max_rows = 0
     params = dict(codes=codes, start_date=start_date, end_date=end_date,
                   source=source, interval=interval, max_rows=max_rows)
     if adjustment is not None:
