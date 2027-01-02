@@ -316,6 +316,13 @@ class DataConfig(_EnvBase):
     market_data_order_macro: str = Field(alias="MARKET_DATA_ORDER_MACRO", default="")
     market_data_order_forex: str = Field(alias="MARKET_DATA_ORDER_FOREX", default="")
     market_data_order_index: str = Field(alias="MARKET_DATA_ORDER_INDEX", default="")
+    qstock_pg_dsn: str = Field(alias="QSTOCK_PG_DSN", default="")
+    qstock_statement_timeout_ms: int = Field(
+        alias="QSTOCK_STATEMENT_TIMEOUT_MS", default=5000, ge=100, le=30000
+    )
+    qstock_connect_timeout_s: int = Field(alias="QSTOCK_CONNECT_TIMEOUT_S", default=3, ge=1, le=15)
+    qstock_pool_max: int = Field(alias="QSTOCK_POOL_MAX", default=4, ge=1, le=16)
+    qstock_minute60_strict_db: EnvBool = Field(alias="QSTOCK_MINUTE60_STRICT_DB", default=False)
 
 
 # ---------------------------------------------------------------------------

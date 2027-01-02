@@ -170,6 +170,8 @@ class MarketDataTool(FileBoundTool, BaseTool):
                     "Key-gated: tushare (A-shares), finnhub/alphavantage/tiingo/fmp (US/global). "
                     "india_broker: read-only Shoonya/Dhan bars for .NS/.BO. "
                     "mt5: forex/metals from a local MetaTrader 5 terminal (Windows; EUR/USD, XAUUSD.FX). "
+                    "qstock: A-share native qfq daily and 2026+ 60m from local qstock_prod PostgreSQL "
+                    "(explicit source; needs QSTOCK_PG_DSN). "
                     "local: your own CSV/Parquet/DuckDB files."
                 ),
                 "default": "auto",

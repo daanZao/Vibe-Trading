@@ -59,6 +59,7 @@ VALID_SOURCES: set[str] = {
     "mt5",
     "b3_cotahist",
     "local",
+    "qstock",
     "auto",
 }
 
@@ -122,6 +123,7 @@ def _ensure_registered() -> None:
             "backtest.loaders.mt5_loader",
             "backtest.loaders.b3_cotahist_loader",
             "backtest.loaders.local_loader",
+            "backtest.loaders.qstock_loader",
         ]
         import importlib
 
@@ -150,7 +152,7 @@ def _ensure_registered() -> None:
 # as if it were Toman — a caliber error of about six orders of magnitude, not a
 # missing-data error. An unreachable Iranian endpoint must be visible.
 _NO_NETWORK_FALLBACK_SOURCES: frozenset[str] = frozenset(
-    {"local", "gildata", "fmp", "nobitex", "wallex", "b3_cotahist"}
+    {"local", "gildata", "fmp", "nobitex", "wallex", "b3_cotahist", "qstock"}
 )
 
 
@@ -180,6 +182,7 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
         "yahoo",
         "akshare",
         "tushare",
+        "qstock",
         "local",
     ],
     "us_equity": [
@@ -285,6 +288,7 @@ PRICE_CALIBER_BY_SOURCE: dict[str, str] = {
     "alphavantage": "raw",  # TIME_SERIES_DAILY, not the _ADJUSTED endpoint
     "longbridge": "raw",  # pins AdjustType.NoAdjust
     "b3_cotahist": "raw",  # B3 COTAHIST files carry traded prices only
+    "qstock": "split_dividend",  # native multiplicative qfq from stock_daily_qfq
 }
 
 #: Per-(source, market) exceptions to the per-source table.
@@ -671,6 +675,7 @@ def get_loader_cls_with_fallback(source: str) -> Type[Any]:
             "wallex": "Wallex's public endpoint was unreachable. It quotes in "
             "Toman (TMN) and has no substitute — check network access "
             "to api.wallex.ir.",
+            "qstock": "Set QSTOCK_PG_DSN to the local qstock_prod PostgreSQL connection string.",
         }.get(source, "")
         raise NoAvailableSourceError(
             f"Data source '{source}' is unavailable and does not fall back to a "

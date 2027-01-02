@@ -14,6 +14,7 @@ INTERVAL_MINUTES = {"1m": 1, "5m": 5, "15m": 15, "30m": 30, "1H": 60, "4H": 240,
 INTERVALS = (*INTERVAL_MINUTES, "1W", "1M")
 _VERIFIED_MINUTES = {"5m", "15m", "30m", "1H"}
 _DAILY_ONLY = {"tencent", "pykrx", "b3_cotahist"}
+_EXPLICIT_INTERVALS = {"qstock"}
 
 
 class HistoryPaused(Exception):
@@ -51,7 +52,7 @@ def inventory():
             known = ["1D", "1W", "1M"]
         if name == "baostock":
             known = ["5m", "15m", "30m", "1H", "1D", "1W", "1M"]
-        if "1D" in known:
+        if "1D" in known and name not in _EXPLICIT_INTERVALS:
             known = list(dict.fromkeys([*known, "1W", "1M"]))
         markets = [market for market, chain in registry.FALLBACK_CHAINS.items() if name in chain]
         result.append(
@@ -125,6 +126,10 @@ def plan(codes, start_date, end_date, interval, source):
         raise ValueError("Request settled dates in an ordered range")
     if interval not in INTERVALS:
         raise ValueError("Unsupported historical interval")
+    if source == "qstock" and interval == "1H" and start < date(2026, 1, 1):
+        raise ValueError(
+            "qstock 1H history starts at 2026-01-01; request start_date >= 2026-01-01"
+        )
     parts, routes = [], {}
     upper_rows = 0
     for code in codes:
@@ -228,8 +233,20 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
     if not isinstance(rows, list) or not rows or len(rows) > 10000:
         raise ValueError("Source returned missing, sampled or oversized bars")
     output, stamps = [], []
-    lower = datetime.fromisoformat(start).replace(tzinfo=timezone.utc)
+    effective_start = start
+    if provenance.get("clipped_start_date"):
+        effective_start = provenance.get("effective_start_date") or (
+            "2026-01-01"
+            if provenance.get("source") == "qstock" and interval == "1H"
+            else start
+        )
+    lower = datetime.fromisoformat(effective_start).replace(tzinfo=timezone.utc)
     upper = datetime.fromisoformat(end).replace(tzinfo=timezone.utc) + timedelta(days=1)
+    allow_missing = False
+    if market != "crypto":
+        from backtest.loaders.registry import _A_SHARE_INDEX_CODE
+
+        allow_missing = market == "a_share" and not _A_SHARE_INDEX_CODE.match(str(symbol))
     labelled = True
     for row in rows:
         raw = row.get("trade_date")
@@ -240,7 +257,7 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
             inside = lower <= stamp < upper
         else:
             # An exchange-labelled bar belongs to the chunk by its local day.
-            inside = start <= stamp.date().isoformat() <= end
+            inside = effective_start <= stamp.date().isoformat() <= end
         stamp = stamp.astimezone(timezone.utc)
         if not inside:
             raise ValueError("Source returned a bar outside the requested chunk")
@@ -280,7 +297,9 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
         # A recent tail must not pass as an old requested window. This bound
         # catches truncation; it is deliberately NOT a calendar-completeness proof.
         tolerance = timedelta(days=7 if interval not in {"1W", "1M"} else 35)
-        if stamps[0] - lower > tolerance or upper - stamps[-1] > tolerance:
+        if not (allow_missing and provenance.get("source") == "qstock") and (
+            stamps[0] - lower > tolerance or upper - stamps[-1] > tolerance
+        ):
             raise ValueError("Source returned a truncated boundary; requested history is missing")
     meta = {
         **provenance,
@@ -302,7 +321,15 @@ def _normalize(rows, symbol, start, end, interval, provenance, market):
     if market != "crypto":
         from .calendars import validate
 
-        output, calendar_meta = validate(output, market, start, end, interval, provenance)
+        output, calendar_meta = validate(
+            output,
+            market,
+            effective_start,
+            end,
+            interval,
+            provenance,
+            allow_missing=allow_missing,
+        )
         meta.update(calendar_meta)
     return output, meta
 
