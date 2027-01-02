@@ -413,7 +413,7 @@ def test_registry_routing_and_calendars_declarations():
     assert "qstock" in registry.VALID_SOURCES
     assert registry.LOADER_REGISTRY["qstock"] is DataLoader
     assert registry.is_no_network_fallback_source("qstock")
-    assert all("qstock" not in chain for chain in registry.FALLBACK_CHAINS.values())
+    assert registry.FALLBACK_CHAINS["a_share"].index("qstock") < registry.FALLBACK_CHAINS["a_share"].index("local")
     assert registry.PRICE_CALIBER_BY_SOURCE["qstock"] == "split_dividend"
     assert "qstock" in EXCLUDED_PUBLIC_SOURCES
     assert intraday_source_clock("qstock")["timestamp_basis"] == "bar_end"

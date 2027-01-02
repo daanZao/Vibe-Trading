@@ -187,6 +187,7 @@ FALLBACK_CHAINS: dict[str, list[str]] = {
         "yahoo",
         "akshare",
         "tushare",
+        "qstock",
         "local",
     ],
     "us_equity": [
